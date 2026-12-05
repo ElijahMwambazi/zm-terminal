@@ -1,0 +1,266 @@
+# Market data observability ledger
+
+Status: storage foundation only. Migration `db/init/018_market_data_observability.sql`, adapter `apps/api/app/services/data_observability.py`,
+tests `apps/api/tests/test_data_observability.py` (offline) and `test_data_observability_db.py` / `test_application_role_privileges.py`
+(disposable PostgreSQL). No dataset, job, API or UI uses it yet.
+
+## 1. Purpose
+
+The freshness contract (`docs/design/market-data-freshness.md`) decides freshness from inputs. Until now nothing persisted those
+inputs. This ledger keeps operational **evidence** for each dataset and source:
+
+- when the source was checked and what the check established;
+- which source observation the check reported as the latest;
+- when ingestion was attempted;
+- whether each attempt finished successfully or with an error;
+- from these, the last attempt time and the last successful ingestion time.
+
+## 2. Evidence, not freshness
+
+The ledger records what happened. It never records what that means. No table, column or view holds `FRESH`, `LATEST_PUBLISHED`,
+`MARKET_CLOSED`, `STALE`, `UPDATE_MISSED` or `UNAVAILABLE`. Freshness stays a deterministic, derived decision:
+
+```
+evaluate_freshness(policy, DatasetState(latest persisted observation, ingestion timestamps), latest SourceCheck, now=...)
+```
+
+The ledger supplies the `SourceCheck` and the two ingestion timestamps. The persisted market observations, the `FreshnessPolicy` and
+`now` come from elsewhere. There is no `dataset_health`, `dataset_freshness` or `current_status` table.
+
+## 3. Stable dataset and source keys
+
+Every event is keyed by `(dataset_key, source_key)`. Both are stable internal identifiers, not display labels, for example
+`fx.usdzmw` + `boz` or `oil.brent.monthly` + `world_bank_pink_sheet`. No keys are registered in this slice.
+
+| Grammar | Pattern | Max length |
+|---|---|---|
+| dataset_key, source_key | `^[a-z0-9][a-z0-9._-]*$` | 128 |
+
+This grammar rejects empty strings, whitespace, upper case, URLs (`:` and `/`), punctuation-led keys and human-readable labels.
+The same pattern and length are enforced by `validate_key` in Python and by CHECK constraints in SQL. An offline test asserts that
+the two copies stay identical.
+
+Pairs are never merged. Latest checks and ingestion timestamps are per pair, so two providers of one dataset are two independent
+streams of evidence. Choosing between providers is future work.
+
+## 4. Source-check ledger
+
+`market_data_observability_source_checks` holds one row per **completed** source check:
+
+| Column | Meaning |
+|---|---|
+| `id` | ledger id (BIGSERIAL); the tie-breaker for equal `checked_at` |
+| `dataset_key`, `source_key` | the pair |
+| `checked_at` | when the check ran, supplied by the caller (TIMESTAMPTZ) |
+| `state` | `success`, `no_publication` or `error` |
+| `observation_*` | the source's latest observation identity, on success only (section 7) |
+| `observation_published_at` | the source's publication time for it, when known |
+| `error_code` | a machine-readable code, on error only (section 13) |
+| `recorded_at` | database audit time; never used as check recency |
+
+Each call to `record_source_check` is a new event. Two identical checks at different times are two rows; that is intended.
+
+## 5. NEVER_CHECKED is absence
+
+`NEVER_CHECKED` means no check has ever completed. A row would mean a check happened, so the state cannot be stored: the CHECK
+constraint allows only the three completed states, and `record_source_check` refuses `NEVER_CHECKED`. When a pair has no rows,
+`fetch_latest_source_check` returns `SourceCheck(SourceCheckState.NEVER_CHECKED)`. It never invents an event.
+
+## 6. Source-check state invariants
+
+Enforced by `mdo_source_checks_state_shape` in SQL and by `source_check_row` in Python:
+
+| state | observation | error_code |
+|---|---|---|
+| `success` | required | must be NULL |
+| `no_publication` | must be NULL, published_at included | must be NULL |
+| `error` | must be NULL, published_at included | required |
+
+`SourceCheck` from `data_freshness.py` already requires an observation for exactly the SUCCESS state. The ledger adds the error-code
+rule, because `SourceCheck` carries no error code.
+
+## 7. ObservationId persistence
+
+Identities are stored in typed columns, never as one serialized string. There is exactly one mapping, `_KEY_COLUMNS` in the adapter,
+used by both `encode_observation` and `decode_observation`:
+
+| kind | populated columns | constraint |
+|---|---|---|
+| `instant` | `observation_instant` (TIMESTAMPTZ, written as UTC) | |
+| `date` | `observation_date` (DATE) | |
+| `month` | `observation_year`, `observation_subperiod` | subperiod 1..12 |
+| `quarter` | `observation_year`, `observation_subperiod` | subperiod 1..4 |
+| `year` | `observation_year` | |
+| `ordinal` | `observation_ordinal` (BIGINT), `observation_namespace` | namespace has a non-space character |
+
+- `observation_year` is limited to 1..9999, Python's `MINYEAR..MAXYEAR`.
+- BIGINT is exactly the contract's signed ordinal range, -2^63..2^63-1.
+- Every column outside the kind must be NULL. `mdo_source_checks_observation_shape` checks this.
+- The CASE is wrapped in `COALESCE(..., false)`, because a CHECK that evaluates to NULL passes. Without it, a month with a NULL
+  subperiod would be accepted.
+
+Decoding rebuilds the identity through `ObservationId(...)`, so the contract's own validation runs again on every read.
+
+**Instants** keep the foundation's absolute-UTC semantics. `ObservationId` normalizes to UTC, `observation_published_at` is written
+as UTC, and both are converted back to UTC on read, whatever the session time zone is. Equivalent offsets of one instant therefore
+reconstruct the same identity. The two DST-fold readings of one wall-clock time remain distinct instants, one hour apart.
+
+## 8. Latest-check ordering
+
+The latest check of a pair is the one with the largest `checked_at`, ties broken by the larger `id`, i.e.
+`ORDER BY checked_at DESC, id DESC`. A row inserted later but with an older `checked_at` does not become the latest.
+`recorded_at`, the insertion time, is never used for recency.
+
+The read-only view `market_data_observability_latest_source_checks` (`DISTINCT ON (dataset_key, source_key)` with that ordering, not
+materialized) is the single definition, and `fetch_latest_source_check` reads it. An index on
+`(dataset_key, source_key, checked_at DESC, id DESC)` supports it.
+
+## 9. Ingestion attempt and result are separate
+
+A source check and a database ingestion are different events. A source can be checked without ingesting anything, and an ingestion
+can run from evidence that is already local. They are therefore separate tables, linked only optionally.
+
+Attempt and result are also separate from each other, as an append-only two-stage lifecycle:
+
+- `market_data_observability_ingestion_attempts`: `id`, `dataset_key`, `source_key`, `started_at`, optional `source_check_id`,
+  `recorded_at`. Written **before** persistence work starts.
+- `market_data_observability_ingestion_results`: `attempt_id` (the primary key, so at most one result per attempt),
+  `attempt_started_at`, `finished_at`, `outcome`, `error_code`, `recorded_at`. Written after the attempt ends.
+
+No row is ever updated to change a status. An attempt without a result stays visible. No UPDATE privilege is needed anywhere.
+
+**Linking an attempt to a check** uses a composite foreign key `(source_check_id, dataset_key, source_key)` that references
+`UNIQUE (id, dataset_key, source_key)` on the checks. A check of another dataset or source cannot be linked. With
+`source_check_id` NULL the foreign key does not apply (MATCH SIMPLE), so the link stays optional.
+
+## 10. Open attempts
+
+An attempt with no result is **open**: unfinished, or its process died. In this slice an open attempt is not an error, not stale and
+not timed out. There is no watchdog and no timeout. The ledger keeps `started_at` so that a future operational policy can decide
+what an old open attempt means.
+
+## 11. Terminal results
+
+Outcomes are only `success` and `error`.
+
+- `success` includes a successful no-op, where the store was already current and no rows were needed. It carries no error code.
+- `error` requires an error code.
+
+The order rule is `finished_at >= started_at`. The database enforces it without a trigger:
+
+- the result row copies the attempt's start into `attempt_started_at`;
+- a composite foreign key `(attempt_id, attempt_started_at)` → `UNIQUE (id, started_at)` pins that copy to the real start;
+- the CHECK `finished_at >= attempt_started_at` then applies.
+
+`finish_ingestion_attempt` reads the start in the same transaction, refuses an earlier finish and refuses an unknown attempt.
+
+**Duplicates and conflicts** follow the Bank FX store convention:
+
+- The first result is inserted. The function returns `True`.
+- An identical repeat (same `finished_at` instant, outcome and error code) is a no-op. The function returns `False`.
+- Any different second result raises `ObservabilityConflictError`, whether it changes success to error or the reverse, the error
+  code, or the finish time. Nothing is written.
+- The primary key still blocks a second row from a writer that bypasses the adapter.
+
+## 12. Last attempt and last success
+
+`fetch_ingestion_timestamps(dataset_key, source_key)` returns `IngestionTimestamps(last_attempt_at, last_success_at)`, the future
+inputs for `DatasetState.last_ingestion_attempt_at` and `last_ingestion_success_at`. They are not wired into any dataset yet.
+
+- `last_attempt_at` is the latest `started_at` of any attempt of the pair, including open and failed ones.
+- `last_success_at` is the latest `finished_at` of a `success` result of the pair, by finish time rather than attempt order.
+
+A failed attempt or an open attempt never replaces an earlier success.
+
+## 13. Error-code policy
+
+Error codes are bounded, machine-readable, dot-separated lowercase segments:
+
+| Pattern | Max length |
+|---|---|
+| `^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$` | 64 |
+
+Examples are `network.timeout`, `source.http_error`, `parse.invalid_layout` and `store.conflict`. The grammar is enforced in Python
+and SQL, and both copies are tested to be identical. No global vocabulary is fixed yet. Error codes are never used to infer
+freshness.
+
+## 14. No raw failure details
+
+There is no column for messages, stack traces, response bodies, HTML or JSON payloads, credentials, connection strings, URLs, bank
+names or rates, or document contents. The error-code grammar itself rejects free text: spaces, `:`, `/`, `<`, `{` and upper case all
+fail. Conflict and contract errors name only ids, keys and outcomes.
+
+## 15. Immutability
+
+Every observability table is insert-only for **every** role, including the admin role during ordinary DML. The pattern is the same
+as Bank FX's:
+
+- a row trigger `<table>_immutable` (BEFORE UPDATE OR DELETE) raises `integrity_constraint_violation`;
+- a statement trigger `<table>_no_truncate` (BEFORE TRUNCATE) raises the same.
+
+The trigger function `market_data_observability_reject_change()` pins `search_path = pg_catalog, pg_temp`. Schema changes remain a
+deliberate admin migration.
+
+## 16. Application-role privileges
+
+| Object | Application role |
+|---|---|
+| the three tables | SELECT, INSERT |
+| `market_data_observability_latest_source_checks` | SELECT |
+| the two id sequences | USAGE, SELECT (the repository's sequence convention; no UPDATE, so no `setval`) |
+
+The role never has UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER, column grants or ownership. The admin role owns every object.
+
+- **Clean install.** 015 runs before 018, so 018 grants its own objects to the existing role. It fails closed if the role is missing
+  or equals the admin role. It touches no other object's grants.
+- **Convergence.** 015 now treats `market_data_observability_*` like `energy_*` and `bank_fx_*` (SELECT, INSERT). Re-running 015
+  after 018 never reopens its generic legacy `SELECT, INSERT, UPDATE` grant, and repairs any drifted grant on these tables.
+
+## 17. Relationship to `data_freshness.py`
+
+`data_freshness.py` stays the domain contract, and the ledger is its persistence adapter. The adapter imports `SourceCheckState`,
+`IdentityKind`, `ObservationId`, `Observation` and `SourceCheck`, and defines no parallel version of them. It adds only what the ledger
+itself needs:
+
+- the key and error-code grammars;
+- `IngestionOutcome` (success / error);
+- `IngestionTimestamps`;
+- `ObservabilityContractError` and `ObservabilityConflictError`.
+
+Python API:
+
+- `record_source_check(dataset_key, source_key, check, *, error_code=None) -> id`
+- `fetch_latest_source_check(dataset_key, source_key) -> SourceCheck` (`NEVER_CHECKED` when there are no rows)
+- `start_ingestion_attempt(dataset_key, source_key, *, started_at, source_check_id=None) -> attempt id`
+- `finish_ingestion_attempt(attempt_id, *, finished_at, outcome, error_code=None) -> bool` (True when inserted, False on an identical replay)
+- `fetch_ingestion_timestamps(dataset_key, source_key) -> IngestionTimestamps`
+- `encode_observation` / `decode_observation`, `validate_key`, `validate_error_code`
+
+Conventions:
+
+- Every function takes an optional `engine`.
+- Every write is one transaction that touches only observability tables. A partially encoded check cannot be stored, because encoding
+  and validation finish before the transaction opens.
+- Event times are caller-supplied and must be timezone-aware. Nothing reads a clock.
+- SQL is SQLAlchemy Core `text()` with schema-qualified `public.*` relations.
+
+## 18. Why freshness is not persisted
+
+A stored freshness value goes stale the moment time passes or a policy changes. It would also duplicate a decision the contract
+already makes, from inputs that would then have two sources of truth. Keeping only evidence means any future reader can recompute
+freshness for any `now` and any policy, and `UPDATE_MISSED` stays something `evaluate_freshness` computes from a newer
+source observation, never a stored outcome.
+
+## 19. Not implemented
+
+- existing job integration (no importer or backfill writes to the ledger)
+- provider polling
+- automatic ingestion
+- scheduling
+- dataset-health API
+- frontend status
+- freshness persistence
+- alerting
+- open-attempt timeout policy
+- retention/pruning
+- dataset/source key registry and per-dataset freshness policies

@@ -51,7 +51,7 @@ Implemented work lives in `docs/CURRENT_STATE.md`; this file is only sequencing.
 - Further yield-curve analytics: historical spread charts, inversion interpretation, steepening/flattening, curvature, PCA, real-yield curves, term premium
 - `OIL ZM` versus ERB petrol/diesel comparisons (lagged comparisons or spreads); `OIL ZM` is not a pump price and is not combined with ERB fuel anywhere today
 - Cross-market `COMPARE` / `CHART` / `CORR` (after the underlying histories are stable)
-- Market Data Reliability, remaining slices (the shared freshness contract foundation exists; `docs/design/market-data-freshness.md`): per-dataset freshness policies mapped from the existing flags, a derived-freshness combinator, source-check and ingestion observability storage, a dataset-health API kept separate from `/health` and `/system`, UI health indicators, then scheduling and automatic ingestion. Not started; no provider schedules are assumed
+- Market Data Reliability, remaining slices (the shared freshness contract foundation and the append-only source-check/ingestion observability ledger exist; `docs/design/market-data-freshness.md`, `docs/design/market-data-observability.md`): source-check and ingestion recording in the actual jobs, per-dataset freshness policies/configuration mapped from the existing flags, catch-up reconciliation, a derived-freshness combinator and propagation to derived series, a dataset-health API kept separate from `/health` and `/system`, UI health indicators, then scheduling and automatic ingestion; LASI and source-evolution work are also still open. Not started; no provider schedules are assumed
 
 ## Long-term expansion
 
