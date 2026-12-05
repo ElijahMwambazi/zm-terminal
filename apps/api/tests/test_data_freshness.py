@@ -4,6 +4,7 @@ import ast
 import inspect
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -47,7 +48,7 @@ def held(observation, **kw):
 
 MONTHLY = FreshnessPolicy(Cadence.MONTHLY, IdentityKind.MONTH, source_check_valid_for=7 * DAY, max_period_lag=2,
                           timezone=LUSAKA)
-MONTHLY_NO_AGE = FreshnessPolicy(Cadence.MONTHLY, IdentityKind.MONTH, source_check_valid_for=7 * DAY)
+MONTHLY_NO_AGE = FreshnessPolicy(Cadence.MONTHLY, IdentityKind.MONTH, source_check_valid_for=7 * DAY, timezone=LUSAKA)
 CONTINUOUS = FreshnessPolicy(Cadence.CONTINUOUS, IdentityKind.INSTANT, source_check_valid_for=timedelta(minutes=10),
                              fresh_within=timedelta(minutes=5))
 SESSION = FreshnessPolicy(Cadence.TRADING_SESSION, IdentityKind.INSTANT, source_check_valid_for=timedelta(hours=1),
@@ -108,7 +109,7 @@ def test_source_error_is_visible_and_not_proof_of_anything():
     (Cadence.UNKNOWN, IdentityKind.MONTH, ObservationId.month(2025, 6)),
 ])
 def test_confirmed_latest_publication_is_latest_published_even_for_an_earlier_period(cadence, kind, persisted):
-    policy = FreshnessPolicy(cadence, kind, source_check_valid_for=7 * DAY)
+    policy = FreshnessPolicy(cadence, kind, source_check_valid_for=7 * DAY, timezone=LUSAKA)
     r = evaluate_freshness(policy, held(Observation(persisted)), ok(Observation(persisted)), now=NOW)
     assert (r.freshness, r.reason) == (Freshness.LATEST_PUBLISHED, Reason.SOURCE_CONFIRMS_LATEST)
 
@@ -176,7 +177,7 @@ def test_open_session_uses_the_age_window():
 @pytest.mark.parametrize("cadence", [Cadence.MONTHLY, Cadence.ANNUAL, Cadence.IRREGULAR, Cadence.DAILY])
 def test_market_session_is_rejected_for_publication_cadences(cadence):
     kind = IdentityKind.YEAR if cadence is Cadence.ANNUAL else IdentityKind.MONTH
-    policy = FreshnessPolicy(cadence, kind, source_check_valid_for=DAY)
+    policy = FreshnessPolicy(cadence, kind, source_check_valid_for=DAY, timezone=LUSAKA)
     session = MarketSession(is_open=False, latest_completed_session=ObservationId.year(2026))
     with pytest.raises(FreshnessContractError):
         evaluate_freshness(policy, held(None), NEVER, now=NOW, session=session)
@@ -360,4 +361,243 @@ def test_evaluator_module_is_pure():
                 for a in (n.names if isinstance(n, ast.Import) else [n])}
     assert imported <= {"__future__", "dataclasses", "datetime", "enum"}
     calls = {n.func.attr for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)}
-    assert not calls & {"now", "utcnow", "today", "time", "open"}
+    assert not calls & {"now", "utcnow", "today", "time", "open", "getenv"}
+    names = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+    assert "environ" not in names
+
+
+# --- P2-1: absolute UTC time (DST folds) ----------------------------------------------------------------------------
+
+NY = ZoneInfo("America/New_York")
+FOLD0 = datetime(2026, 11, 1, 1, 30, tzinfo=NY)  # 05:30 UTC (EDT)
+FOLD1 = datetime(2026, 11, 1, 1, 30, fold=1, tzinfo=NY)  # 06:30 UTC (EST), one hour later
+INSTANT_DAILY = FreshnessPolicy(Cadence.DAILY, IdentityKind.INSTANT, source_check_valid_for=timedelta(minutes=30),
+                                fresh_within=timedelta(minutes=30))
+
+
+def test_fold_instants_are_ordered_by_absolute_time():
+    assert FOLD0 == FOLD1  # the stdlib compares same-tzinfo datetimes by wall clock: the hazard being guarded
+    a, b = ObservationId.instant(FOLD0), ObservationId.instant(FOLD1)
+    assert a.compare(b) == -1 and b.compare(a) == 1 and a != b
+
+
+def test_fold0_persisted_fold1_source_is_update_missed():
+    r = evaluate_freshness(CONTINUOUS, held(instant(FOLD0)), ok(instant(FOLD1), at=FOLD1), now=FOLD1)
+    assert (r.freshness, r.reason) == (Freshness.UPDATE_MISSED, Reason.SOURCE_HAS_NEWER_OBSERVATION)
+
+
+def test_fold_age_is_the_real_elapsed_hour():
+    r = evaluate_freshness(CONTINUOUS, held(instant(FOLD0)), NEVER, now=FOLD1)
+    assert (r.freshness, r.observation_age) == (Freshness.STALE, timedelta(hours=1))
+
+
+def test_source_check_currentness_across_the_fold():
+    obs = instant(FOLD0 - timedelta(minutes=10))
+    r = evaluate_freshness(INSTANT_DAILY, held(obs), ok(obs, at=FOLD0), now=FOLD1)  # wall clock equal, an hour elapsed
+    assert r.source_check_current is False and r.freshness is Freshness.STALE
+    r = evaluate_freshness(INSTANT_DAILY, held(obs), ok(obs, at=FOLD0), now=FOLD0)
+    assert r.source_check_current is True and r.freshness is Freshness.LATEST_PUBLISHED
+
+
+def test_future_checks_use_absolute_time_across_the_fold():
+    with pytest.raises(FreshnessContractError):  # observation at 06:30 UTC evaluated at 05:30 UTC
+        evaluate_freshness(CONTINUOUS, held(instant(FOLD1)), NEVER, now=FOLD0)
+    with pytest.raises(FreshnessContractError):
+        evaluate_freshness(CONTINUOUS, held(instant(FOLD0)), error(at=FOLD1), now=FOLD0)
+
+
+def test_same_instant_in_different_representations_is_equal():
+    utc = datetime(2026, 11, 1, 6, 30, tzinfo=UTC)
+    reps = (FOLD1, utc, utc.astimezone(LUSAKA), utc.astimezone(ZoneInfo("Africa/Lusaka")))
+    ids = [ObservationId.instant(r) for r in reps]
+    assert all(i == ids[0] and i.compare(ids[0]) == 0 for i in ids)
+    assert ids[0].key[0].tzinfo is timezone.utc
+
+
+# --- P2-2: expired older-source checks do not suppress evaluation -----------------------------------------------------
+
+def test_expired_older_source_check_falls_through_to_period_lag():
+    r = evaluate_freshness(MONTHLY, held(month(2026, 11)), ok(month(2026, 10), at=NOW - 30 * DAY), now=NOW)
+    assert (r.freshness, r.reason, r.period_lag) == (Freshness.FRESH, Reason.WITHIN_PERIOD_LAG, 1)
+    assert r.source_check_current is False and r.latest_source_observation == month(2026, 10)  # history kept
+    assert r.source_check_state is SourceCheckState.SUCCESS
+
+
+def test_expired_older_source_check_with_stale_store_is_stale():
+    r = evaluate_freshness(MONTHLY, held(month(2026, 6)), ok(month(2026, 5), at=NOW - 30 * DAY), now=NOW)
+    assert (r.freshness, r.reason) == (Freshness.STALE, Reason.BEYOND_PERIOD_LAG)
+
+
+def test_expired_older_source_check_falls_through_to_instant_age():
+    obs = instant(NOW - timedelta(minutes=1))
+    r = evaluate_freshness(CONTINUOUS, held(obs), ok(instant(NOW - timedelta(hours=2)), at=NOW - timedelta(hours=1)), now=NOW)
+    assert (r.freshness, r.source_check_current) == (Freshness.FRESH, False)
+
+
+def test_current_older_source_check_is_still_a_contradiction():
+    r = evaluate_freshness(MONTHLY, held(month(2026, 11)), ok(month(2026, 10), at=NOW - DAY), now=NOW)
+    assert (r.freshness, r.reason, r.source_check_current) == (None, Reason.SOURCE_OLDER_THAN_PERSISTED, True)
+
+
+def test_expired_newer_source_check_still_proves_update_missed():
+    r = evaluate_freshness(MONTHLY, held(month(2026, 9)), ok(month(2026, 10), at=NOW - 60 * DAY), now=NOW)
+    assert (r.freshness, r.reason, r.source_check_current) == (Freshness.UPDATE_MISSED, Reason.SOURCE_HAS_NEWER_OBSERVATION,
+                                                               False)
+
+
+# --- P2-3: every input is validated before any decision ---------------------------------------------------------------
+
+def test_future_publication_time_is_rejected_even_when_data_would_be_fresh():
+    obs = instant(NOW - timedelta(seconds=10), published_at=NOW + DAY)
+    with pytest.raises(FreshnessContractError):
+        evaluate_freshness(CONTINUOUS, held(obs), NEVER, now=NOW)
+    with pytest.raises(FreshnessContractError):  # also on the source side, before UPDATE_MISSED
+        evaluate_freshness(CONTINUOUS, held(None), ok(obs), now=NOW)
+
+
+def test_publication_after_the_period_but_before_now_is_valid():
+    r = evaluate_freshness(MONTHLY, held(month(2026, 10, published_at=NOW - DAY)), ok(month(2026, 10)), now=NOW)
+    assert r.freshness is Freshness.LATEST_PUBLISHED
+
+
+def test_future_month_is_rejected_before_latest_published():
+    with pytest.raises(FreshnessContractError):
+        evaluate_freshness(MONTHLY, held(month(2027, 1)), ok(month(2027, 1)), now=NOW)
+
+
+def test_future_source_month_is_rejected_before_update_missed():
+    with pytest.raises(FreshnessContractError):
+        evaluate_freshness(MONTHLY, held(month(2026, 11)), ok(month(2027, 1)), now=NOW)
+    with pytest.raises(FreshnessContractError):
+        evaluate_freshness(MONTHLY, held(None), ok(month(2027, 1)), now=NOW)
+
+
+@pytest.mark.parametrize("kind, cadence, future, current", [
+    (IdentityKind.QUARTER, Cadence.QUARTERLY, ObservationId.quarter(2027, 1), ObservationId.quarter(2026, 4)),
+    (IdentityKind.YEAR, Cadence.ANNUAL, ObservationId.year(2027), ObservationId.year(2026)),
+    (IdentityKind.DATE, Cadence.DAILY, ObservationId.day(date(2026, 12, 6)), ObservationId.day(date(2026, 12, 5))),
+    (IdentityKind.MONTH, Cadence.MONTHLY, ObservationId.month(2027, 1), ObservationId.month(2026, 12)),
+])
+def test_future_periods_rejected_and_current_period_accepted(kind, cadence, future, current):
+    policy = FreshnessPolicy(cadence, kind, source_check_valid_for=DAY, timezone=LUSAKA)
+    with pytest.raises(FreshnessContractError):
+        evaluate_freshness(policy, held(Observation(future)), ok(Observation(future)), now=NOW)
+    r = evaluate_freshness(policy, held(Observation(current)), ok(Observation(current)), now=NOW)
+    assert r.freshness is Freshness.LATEST_PUBLISHED
+
+
+def test_future_period_uses_the_policy_calendar_not_utc():
+    late_utc = datetime(2026, 11, 30, 23, 30, tzinfo=UTC)  # 2026-12-01 01:30 in Lusaka
+    december = month(2026, 12)
+    check = ok(december, at=late_utc - timedelta(minutes=5))
+    r = evaluate_freshness(MONTHLY, held(december), check, now=late_utc)  # current in Lusaka: accepted
+    assert r.freshness is Freshness.LATEST_PUBLISHED
+    with pytest.raises(FreshnessContractError):  # still November in UTC: December is a future period there
+        evaluate_freshness(replace(MONTHLY, timezone=UTC), held(december), check, now=late_utc)
+
+
+def test_ordinal_identity_is_not_treated_as_a_calendar_period():
+    policy = FreshnessPolicy(Cadence.IRREGULAR, IdentityKind.ORDINAL, source_check_valid_for=DAY, ordinal_namespace="tender")
+    big = Observation(ObservationId.ordinal("tender", 999_999))  # would be "year 999999" if read as a period
+    r = evaluate_freshness(policy, held(big), ok(big), now=NOW)
+    assert r.freshness is Freshness.LATEST_PUBLISHED
+
+
+def test_validation_precedes_the_coverage_gate():
+    with pytest.raises(FreshnessContractError):
+        evaluate_freshness(MONTHLY, DatasetState(Coverage.NOT_IMPLEMENTED), error(at=NOW + DAY), now=NOW)
+
+
+def test_future_session_identity_is_rejected():
+    session = MarketSession(is_open=False, latest_completed_session=ObservationId.instant(NOW + DAY))
+    with pytest.raises(FreshnessContractError):
+        evaluate_freshness(SESSION, held(instant(NOW - DAY)), NEVER, now=NOW, session=session)
+
+
+def test_period_policies_need_an_explicit_calendar_timezone():
+    for kind in (IdentityKind.DATE, IdentityKind.MONTH, IdentityKind.QUARTER, IdentityKind.YEAR):
+        with pytest.raises(FreshnessContractError):
+            FreshnessPolicy(Cadence.UNKNOWN, kind, source_check_valid_for=DAY)
+    with pytest.raises(FreshnessContractError):
+        FreshnessPolicy(Cadence.CONTINUOUS, IdentityKind.INSTANT, source_check_valid_for=DAY, timezone=LUSAKA)
+
+
+# --- P2-4: ObservationId invariants at construction --------------------------------------------------------------------
+
+@pytest.mark.parametrize("build", [
+    lambda: ObservationId.month(2026, 0),
+    lambda: ObservationId.month(2026, 13),
+    lambda: ObservationId.month(2026, 11.5),
+    lambda: ObservationId.month(2026.0, 11),
+    lambda: ObservationId.month(2026, True),
+    lambda: ObservationId.month("2026", 11),
+    lambda: ObservationId.quarter(2026, 0),
+    lambda: ObservationId.quarter(2026, 5),
+    lambda: ObservationId.year(2026.0),
+    lambda: ObservationId.year(True),
+    lambda: ObservationId.year("2026"),
+    lambda: ObservationId.year(0),
+    lambda: ObservationId.year(10_000),
+    lambda: ObservationId.day(datetime(2026, 12, 5, tzinfo=LUSAKA)),
+    lambda: ObservationId.day("2026-12-05"),
+    lambda: ObservationId.instant(datetime(2026, 12, 5)),
+    lambda: ObservationId.instant(date(2026, 12, 5)),
+    lambda: ObservationId.ordinal("", 1),
+    lambda: ObservationId.ordinal("   ", 1),
+    lambda: ObservationId.ordinal(None, 1),
+    lambda: ObservationId.ordinal("tender", 1.0),
+    lambda: ObservationId.ordinal("tender", True),
+], ids=lambda f: "")
+def test_malformed_identities_are_rejected_by_factories(build):
+    with pytest.raises(FreshnessContractError):
+        build()
+
+
+@pytest.mark.parametrize("kind, key, namespace", [
+    (IdentityKind.MONTH, (2026, 13), None),
+    (IdentityKind.MONTH, (2026, 11.5), None),
+    (IdentityKind.MONTH, (2026,), None),  # wrong shape
+    (IdentityKind.MONTH, (2026, 11, 1), None),  # extra member
+    (IdentityKind.MONTH, [2026, 11], None),  # not a tuple
+    (IdentityKind.MONTH, (2026, 11), "calendar"),  # namespace on a calendar identity
+    (IdentityKind.QUARTER, (2026, 5), None),
+    (IdentityKind.YEAR, (2026.0,), None),
+    (IdentityKind.YEAR, (False,), None),
+    (IdentityKind.YEAR, 2026, None),
+    (IdentityKind.DATE, (date(2026, 12, 5), date(2026, 12, 6)), None),
+    (IdentityKind.INSTANT, (datetime(2026, 12, 5),), None),  # naive
+    (IdentityKind.INSTANT, datetime(2026, 12, 5, tzinfo=UTC), None),  # missing tuple wrapper
+    (IdentityKind.INSTANT, ((datetime(2026, 12, 5, tzinfo=UTC),),), None),  # extra wrapper
+    (IdentityKind.INSTANT, (datetime(2026, 12, 5, tzinfo=UTC),), "x"),
+    (IdentityKind.ORDINAL, (5,), None),  # missing namespace
+    (IdentityKind.ORDINAL, (5,), " "),
+    (IdentityKind.ORDINAL, ("5",), "tender"),
+    (IdentityKind.ORDINAL, (5, 6), "tender"),
+    ("month", (2026, 11), None),  # kind must be the enum
+])
+def test_malformed_identities_are_rejected_by_direct_construction(kind, key, namespace):
+    with pytest.raises(FreshnessContractError):
+        ObservationId(kind, key, namespace)
+
+
+def test_valid_identity_boundaries_are_accepted():
+    for identity in (ObservationId.month(2026, 1), ObservationId.month(2026, 12), ObservationId.quarter(2026, 1),
+                     ObservationId.quarter(2026, 4), ObservationId.year(1), ObservationId.year(9999),
+                     ObservationId(IdentityKind.MONTH, (2026, 11)), ObservationId.day(date(2024, 2, 29)),
+                     ObservationId.ordinal("tender", 0), ObservationId.ordinal("tender", -3)):
+        assert identity.compare(identity) == 0
+
+
+def test_malformed_identity_can_no_longer_reach_latest_published():
+    with pytest.raises(FreshnessContractError):
+        bad = Observation(ObservationId(IdentityKind.MONTH, (2026, 13)))
+        evaluate_freshness(MONTHLY, held(bad), ok(bad), now=NOW)
+
+
+def test_wrong_namespace_does_not_match_the_policy():
+    policy = FreshnessPolicy(Cadence.IRREGULAR, IdentityKind.ORDINAL, source_check_valid_for=DAY, ordinal_namespace="tender")
+    with pytest.raises(FreshnessContractError):
+        evaluate_freshness(policy, held(Observation(ObservationId.ordinal("bond", 1))), NEVER, now=NOW)
+    for namespace in (None, "", "  "):
+        with pytest.raises(FreshnessContractError):
+            FreshnessPolicy(Cadence.IRREGULAR, IdentityKind.ORDINAL, source_check_valid_for=DAY, ordinal_namespace=namespace)

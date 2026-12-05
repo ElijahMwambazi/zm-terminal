@@ -42,24 +42,45 @@ The result of the most recent check of the upstream source, performed elsewhere 
 
 ## 6. Decision rules (precedence; first match wins)
 
+0. **Validate every input** before any decision (section 6a). A violation raises `FreshnessContractError`; no positive result
+   (`FRESH`, `LATEST_PUBLISHED`, `UPDATE_MISSED`, `MARKET_CLOSED`, `UNAVAILABLE`) and no coverage result can precede it.
 1. Coverage `NOT_IMPLEMENTED` -> no freshness (`not_implemented`).
 2. Nothing persisted:
    - `SUCCESS` check (it reported an observation) -> `UPDATE_MISSED` (`source_has_unpersisted_observation`);
    - **current** `NO_PUBLICATION` check -> `UNAVAILABLE` (`source_no_publication`);
    - `ERROR`, `NEVER_CHECKED`, or an expired `NO_PUBLICATION` check -> no freshness (`no_observation_source_error`,
      `no_observation_never_checked`, `no_observation_check_expired`).
-3. `SUCCESS` check whose observation is newer than the persisted one -> `UPDATE_MISSED` (`source_has_newer_observation`).
-4. `SUCCESS` check whose observation is older than the persisted one -> no freshness (`source_older_than_persisted`): the
-   evidence is inconsistent and is surfaced, not resolved.
+3. `SUCCESS` check (current **or expired**) whose observation is newer than the persisted one -> `UPDATE_MISSED`
+   (`source_has_newer_observation`).
+4. **Current** `SUCCESS` check whose observation is older than the persisted one -> no freshness
+   (`source_older_than_persisted`): the source currently reports something older than the store; the contradiction is surfaced,
+   not resolved. An **expired** older-source check falls through to step 6 (section 7a).
 5. **Current** `SUCCESS` check, equal observations, publication-based cadence -> `LATEST_PUBLISHED` (`source_confirms_latest`).
-6. Otherwise the persisted observation's own age under the policy:
-   - `TRADING_SESSION` with an explicit closed session: `MARKET_CLOSED` if the latest completed session is held
-     (`market_closed_latest_session_held`), else `STALE` (`market_closed_latest_session_missing`);
+   An expired equal check also falls through.
+6. `TRADING_SESSION` with an explicit closed session: `MARKET_CLOSED` if the latest completed session is held
+   (`market_closed_latest_session_held`), else `STALE` (`market_closed_latest_session_missing`).
+7. The persisted observation's own age under the policy:
    - INSTANT identity with `fresh_within`: `FRESH` / `STALE` (`within_age_window` / `beyond_age_window`), boundary inclusive;
    - period identity with `max_period_lag`: `FRESH` / `STALE` (`within_period_lag` / `beyond_period_lag`);
    - no applicable age policy -> no freshness (`no_age_policy`).
 
-A check is **current** when it is `SUCCESS` or `NO_PUBLICATION` and `now - checked_at <= source_check_valid_for` (inclusive).
+A check is **current** when it is `SUCCESS` or `NO_PUBLICATION` and `now - checked_at <= source_check_valid_for` (inclusive,
+absolute time). Whether current or not, the check's state, time and observation are always reported in the result.
+
+### 6a. Validation order
+
+All validity checks run first, in one phase, before the coverage gate and every decision branch:
+
+- every timestamp is timezone-aware: `now`, observation instants, `published_at`, `checked_at`, ingestion attempt and success;
+- none is after `now` (absolute time): observation instant, publication time (of the persisted **and** the source observation),
+  source check time, ingestion attempt and success times, and a supplied session's latest completed session;
+- every identity (persisted, source, session) matches the policy's kind and namespace;
+- no calendar period (DATE, MONTH, QUARTER, YEAR) is after the period containing `now` **in the policy's calendar timezone**.
+  The current period is accepted. ORDINAL identities are source-specific orders, not calendar periods, and are never checked
+  against the calendar.
+
+"Not after `now`" is about `published_at > now` only. A publication released after the period it describes (October data
+published in November) is normal and valid.
 
 ## 7. The `UPDATE_MISSED` proof requirement
 
@@ -74,6 +95,17 @@ source_check = SUCCESS  and  latest_source_observation > latest_persisted_observ
   most `STALE` (tested across monthly, continuous and session policies and all non-success check states).
 - It does not depend on check recency: once the source is known to have published a newer observation than the one held, that
   stays true until ZM Terminal persists it. (Equality, by contrast, can go out of date; see section 8.)
+
+### 7a. Expired source checks: an asymmetry
+
+| expired `SUCCESS` check | what it proves | result |
+|---|---|---|
+| source observation **newer** than persisted | the source published at least one observation ZM Terminal does not hold | `UPDATE_MISSED`, `source_check_current=False` |
+| source observation **older** than persisted | nothing about the present: the check predates data ingested since | falls through to session, age or period-lag rules |
+| source observation **equal** to persisted | nothing about the present: the source may have published since | falls through to session, age or period-lag rules |
+
+Only a **current** older-source check yields `source_older_than_persisted`. A historical check is never deleted, rewritten or
+presented as current: its state, time and observation stay in the result.
 
 ## 8. `LATEST_PUBLISHED`
 
@@ -94,8 +126,28 @@ supplied by the caller; no calendar is built here. Passing a session with any ot
 `ObservationId` describes what an observation is *of*: `INSTANT` (aware timestamp), `DATE`, `MONTH`, `QUARTER`, `YEAR`, or
 `ORDINAL` (a source-specific ordered identity, such as a tender number, inside a named namespace). Identities are ordered only
 against the same kind and namespace; anything else raises `FreshnessContractError`. The policy fixes one identity kind (and
-namespace) per dataset, and both the persisted and source observations must match it. Aware instants compare as absolute times,
-whatever their offsets.
+namespace) per dataset, and both the persisted and source observations must match it.
+
+**Construction invariants.** Identities are validated in `ObservationId.__post_init__`, so direct construction is exactly as safe
+as the factory helpers, and every instance can be compared, formatted, used in period arithmetic and exposed in results:
+
+| kind | key | namespace |
+|---|---|---|
+| INSTANT | one timezone-aware `datetime`, normalized to UTC at construction | none |
+| DATE | one `date` (not a `datetime`) | none |
+| MONTH | `(year, month)`: `int` year 1..9999, `int` month 1..12 | none |
+| QUARTER | `(year, quarter)`: `int` year 1..9999, `int` quarter 1..4 | none |
+| YEAR | `(year,)`: `int` 1..9999 | none |
+| ORDINAL | `(rank,)`: a 64-bit `int` | required: non-empty, not whitespace-only |
+
+Types are strict: `bool`, `float` (even `2026.0`) and `str` (`"2026"`) are rejected, never coerced. Wrong tuple shapes, missing
+or extra members, a non-tuple key and a namespace on a non-ordinal kind are rejected.
+
+**Absolute time.** All instant ordering and elapsed-time arithmetic use absolute UTC instants: instant identities are stored in
+UTC, and observation age, source-check currency and every future-timestamp check convert to UTC first. A timezone's local
+representation, including the DST fold, never changes ordering: `01:30` (fold 0) and `01:30` (fold 1) in America/New_York on
+2026-11-01 are one hour apart, although Python compares such same-`tzinfo` datetimes as equal by wall clock. The same absolute
+instant written with different offsets is one identity.
 
 ## 11. Timestamp semantics
 
@@ -110,7 +162,8 @@ Kept separate and never substituted for one another:
 | `DatasetState.last_ingestion_attempt_at` / `last_ingestion_success_at` | ZM Terminal's own ingestion runs | carried only |
 
 Tests prove that a recent publication, check or ingestion does not make an old observation fresh, and that an old ingestion
-does not make a current observation stale. All timestamps must be aware; future timestamps are rejected.
+does not make a current observation stale. All timestamps must be aware, and future timestamps are rejected before any
+decision (section 6a).
 
 ## 12. Cadence and policy
 
@@ -120,10 +173,12 @@ schedule is not defensibly established is never given a fake one: such a dataset
 `UPDATE_MISSED` from a source check, and otherwise gets no age claim unless an explicit window is supplied.
 
 `FreshnessPolicy` fields: `cadence`, `identity_kind`, `source_check_valid_for` (required), and optional `fresh_within` (INSTANT
-only), `max_period_lag` (period kinds only, with an explicit `timezone`), `ordinal_namespace` (ORDINAL only). Inconsistent
-combinations are rejected. The timezone is a `tzinfo` object supplied by the caller (for example the project's
-`timezone(timedelta(hours=2))` Africa/Lusaka constant), so the evaluator does no timezone-database lookup; period lag is
-computed from the calendar date of `now` in that timezone.
+only), `max_period_lag` (period kinds only), `timezone` (**required for every period kind**, forbidden otherwise),
+`ordinal_namespace` (ORDINAL only, non-empty). Inconsistent combinations are rejected. A period policy without a calendar
+timezone fails closed: the timezone decides both period lag and whether a period is in the future, and is never guessed from
+the machine. The timezone is a `tzinfo` object supplied by the caller (for example the project's
+`timezone(timedelta(hours=2))` Africa/Lusaka constant, or a `zoneinfo.ZoneInfo`), so the evaluator does no timezone-database
+lookup of its own; the current period is the calendar date of `now` in that timezone.
 
 ## 13. Grace periods
 
