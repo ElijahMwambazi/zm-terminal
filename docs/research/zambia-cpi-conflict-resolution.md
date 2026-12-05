@@ -2,7 +2,11 @@
 
 Status: **research and documentation only.** No parser, manifest, storage, migration, API or UI code was changed, no data was imported and no conflict is resolved in code. Base: `main` at `fc46bc1` (CPI foundation merged). Normative context: `docs/research/zambia-cpi-inflation.md`, `docs/design/zambia-cpi-phase1-manifest.md` and the `zamstats_cpi_*` modules. The ten observations are exactly `KNOWN_CONFLICTS` in `apps/api/tests/test_zamstats_cpi_real_source.py`.
 
-Research passes: first pass 2026-11-22 (59 locally held bulletins searched). Verification pass 2026-12-05: 17 of those bulletins were fetched again from the official URLs, each matched its recorded SHA-256 (appendix A), and every raw string, page number and BoZ value cited below was re-read from those files. The verification pass found new evidence for 2014-12 and changed the 2014-08 status (section 5.3).
+Research passes (section 2 has the detail):
+
+- **Earlier research pass** (2026-11-22): 59 bulletins searched. Citations that come only from this pass (for example Vol 119 to 121, 192, 201, 213, 246, 249, 250, 271, 273, 282 and 283) are recorded as first-pass evidence. They were not re-fetched or re-read in the final pass.
+- **Final verification pass** (2026-12-05): 17 named official PDFs were fetched again, their SHA-256 hashes re-checked, and the cited pages in those 17 files re-read, together with the BoZ feed. Rows that come from these files are marked ✓. This pass found new evidence for 2014-12 and changed the 2014-08 status (section 5.3).
+- **Review remediation check** (2026-12-05): one further manifest PDF, Vol 177 (`zam-cpi-2018-01`), was fetched, hash-checked against its manifest pin, and its p3 chart re-read, so that every decisive citation for 2017-03 is pinned (section 5.4).
 
 ## 1. Result
 
@@ -16,15 +20,19 @@ Research passes: first pass 2026-11-22 (59 locally held bulletins searched). Ver
 - Unresolved: `index_all_items` 2014-08 and 2022-10; `index_food` 2023-08; `monthly_inflation_all_items` 2014-12.
 - **No explicit revision marker exists for any of the ten.** The publisher does use `(®) Revised`, `(R) Revised` and `(*) Provisional` markers, but in the 17 re-verified bulletins they appear only on trade and national-accounts tables, never on a CPI cell (the two CPI pages that carry a marker, Vol 130 p27 and Vol 136 p22, carry it under a trade table printed on the same page). Nothing is resolvable under an explicit revision rule (Policy B).
 - **No table is declared authoritative.** Which table carries the odd value changes by month (the Food/Non-Food table in 2014-02, 2014-08, 2019-02 and 2022-10; the annual table in 2013-02, 2017-03 and 2018-05). A global table-precedence rule (Policy A) is not justified.
-- The six exceptions rest on one narrow basis, applied separately to each observation: **a publisher release statement of the value (a narrative sentence or CPI-trend chart labels) agrees with the division composite table, and no printed statement supports the other candidate.** Where that basis is missing, or where the release statements themselves disagree, the observation stays unresolved.
-- Stricter reading for reviewers: if chart labels are not accepted as release statements and only narrative sentences count, the exceptions shrink to **3** (2013-02, 2014-02, 2022-12) and 2017-03, 2018-05 and 2019-02 become unresolved (sections 5.4 to 5.6).
+- The six exceptions do **not** share one identical basis. Each is decided on its own evidence:
+  - **Five index exceptions** (2013-02, 2014-02, 2017-03, 2018-05, 2019-02): a ZamStats release statement of the value agrees with the division composite table (C) in a pinned bulletin. The release statement is either a narrative sentence (2013-02, 2014-02) or clearly identified CPI-trend chart labels (2017-03, 2018-05, 2019-02). No printed release statement supports the competing value, and the competing source cells are preserved. Which index table carries the accepted cell differs from case to case.
+  - **One monthly-inflation exception** (2022-12): the narrative of Vol 237 and the narrative of Vol 238 both state 0.8, and the later Vol 249 Table 8 prints `Dec-22 0.8`. This decision does not use the division composite index table. BoZ's 0.80 is a secondary cross-check only.
+- Where a release statement is missing, or the release statements themselves disagree, the observation stays unresolved.
+- **Evidence standard:** official narrative statements **or** clearly identified official chart labels may support a reviewed per-observation exception. A chart qualifies when its publication identity is known, its series identity is clear (titled CPI, `2009=100`), the month is unambiguous on its axis, the exact value is readable, and provenance (URL, hash, page) is recorded. Charts are **not** globally superior to tables, repeated charts in later bulletins are not independent measurements, and how ZamStats produces charts from tables is unknown.
 - A resolution here is **a research classification with a stated basis, not permission to overwrite**. It needs independent review, an implemented registry and tests before any value is served. Source cells always stay.
 
 ## 2. Method and limits
 
 - Sources: official ZamStats Monthly Bulletin PDFs from `www.zamstats.gov.zm` only, fetched one at a time, with no archive crawl, no OCR (every file has a text layer, read with `pdftotext -layout`), no Cloudflare bypass and no protected portal. Page numbers are 1-based PDF page numbers of the downloaded files. PDFs are not committed.
 - First pass: 59 bulletins (the 14 manifest PDFs, 26 earlier research PDFs and 19 targeted additions around the disputed months). "N sampled bulletins" counts in section 5 come from that pass and describe the sample, not the 283-bulletin archive.
-- Verification pass: 17 bulletins (Vol 130, 136, 140, 141, 152, 164, 167, 181, 182, 191, 235, 236, 237, 238, 245, 255, 261) and the BoZ inflation feed, all re-read on 2026-12-05.
+- Final verification pass: exactly 17 bulletins (Vol 130, 136, 140, 141, 152, 164, 167, 181, 182, 191, 235, 236, 237, 238, 245, 255, 261), fetched again, hash-checked and re-read at the cited pages, plus the BoZ inflation feed, all on 2026-12-05. The other 42 bulletins of the first pass were **not** re-fetched. Rows that cite them carry no ✓ and are first-pass evidence (pinned in appendix A or in the manifest).
+- Review remediation check: Vol 177 (manifest `zam-cpi-2018-01`) fetched, hash-checked against the manifest pin and re-read at p3, 24, 25 and 27 (marked ✓ in 5.4).
 - Table families: **A** = Food/Non-Food national index table (Total, Food CPI, Non-Food CPI; Annex 1.1 in later layouts; manifest family `vertical_labelled`); **B** = annual table (Annual CPI and Annual Inflation Rate; Annex 1.3; `annual_rows`); **C** = division composite table ("Index Numbers of Consumer Prices: Composite (2009 Weights)", later "Consumer Price Index by Division", Annex 1.2), All Items column; **P** = provincial index table (national total column); **S** = headline summary table (weight, latest three months' index, monthly and annual rates); **H** = release statements: the narrative sentence and the CPI-trend chart labels. Only A, B and the monthly tables are in the current manifest; C, P, S and H are corroborating evidence outside it.
 - Parsed Decimal: every cited cell is a plain unsigned decimal printed to two places (indices) or one place (rates). The parsed `Decimal` is the printed string exactly (`"127.32"` -> `Decimal("127.32")`), so it is not repeated per row.
 - Diagnostic arithmetic `((index_t / index_ref) - 1) x 100` on printed indices is reported but is **not** a resolution rule. Each bulletin notes "Inflation rates are computed using unrounded consumer price indices" (confirmed in Vol 130, 136, 140, 141, 152, 164 and 167).
@@ -35,9 +43,9 @@ Research passes: first pass 2026-11-22 (59 locally held bulletins searched). Ver
 - A is titled "Consumer Index Numbers of Consumer Prices - Food and Non-Food (National)" (Annex 1.1 later). B is "Consumer Price Indices (2009=100)" / "Consumer Price Indices and Annual Inflation" (Annex 1.3), with columns "Annual CPI" and "Annual Inflation Rate". C is "Index Numbers of Consumer Prices: Composite (2009 Weights)" / "Consumer Price Index by Division" (Annex 1.2).
 - **No glossary entry, footnote, methodology note or cross-reference states that one of these tables is the authoritative All Items CPI.** The only methodological statement found is the unrounded-indices note. The tables are not described as copies of each other, and nothing explains why they differ, by 0.01 to 0.06 (or 0.80 in May 2018).
 - A and B both print an "All Items" index, come from the same office and are republished unchanged for years, so repetition cannot show which is right. A's 136.92 for February 2014 appears in 19 sampled bulletins and B's 136.96 in 20.
-- **Release statements (H) are different evidence**: "The overall index went up to X in <month>" and the CPI-trend chart labels state the month's CPI in the bulletin's headline section. In every case below where an H statement exists, it equals the composite table (C) All Items value, whichever of A or B differs. That is corroboration from two printed locations, not a declared precedence.
+- **Release statements (H) are different evidence**: "The overall index went up to X in <month>" and the CPI-trend chart labels state the month's CPI in the bulletin's headline section. In every **index** case below where an H statement exists, it equals the composite table (C) All Items value, whichever of A or B differs. (The 2022-12 monthly-rate exception has a different basis; see 5.10.) That is corroboration from two printed locations, not a declared precedence.
 - **The headline summary table (S) is not treated as a release statement.** It usually matches A, B and C (checked: Dec 2013, Jun, Jul and Oct 2014, Jan 2015). But for December 2014 it prints 145.74 in two consecutive bulletins (Vol 140 p6, Vol 141 p5), while A, B and C print 145.70 in Vol 140, Vol 141 and Vol 152. So S can be the odd value out against all three structural tables, and it gives no basis on its own (see 5.3 and 5.9).
-- **Chart labels**: in Vol 167, 181, 182 and 191, every CPI-trend chart label was checked against the same bulletin's tables. All of them appear there, except one 2015 point in Vol 167 (152.62) that predates the tables' range. No disagreement between a chart label and C was found.
+- **Chart labels**: in Vol 167, 181, 182 and 191, every CPI-trend chart label was checked against the same bulletin's tables. All of them appear there, except one 2015 point in Vol 167 (152.62) that predates the tables' range. No disagreement between a chart label and C was found. This shows consistency, not independence: whether the charts are drawn from the same tables is unknown.
 - Table A is unstable over time: for October 2022 it prints 364.29 (Vol 235), 364.26 (Vol 236), then 364.29 (Vol 238 and later); for May 2018 it printed 209.08 in the month's bulletin (Vol 181) and 209.83 from Vol 182 on; its Food cell for August 2023 printed 440.45 through Vol 255 (Jun 2024) and 440.19 from Vol 261 (Dec 2024).
 
 ## 4. Classification vocabulary
@@ -47,12 +55,13 @@ Research passes: first pass 2026-11-22 (59 locally held bulletins searched). Ver
 - `intra_publication_conflict`: two tables, or a table and a release statement, in one publication disagree.
 - `isolated_transcription_candidate`: one value appears once or briefly, while release statements and other locations print another, with no correction notice.
 - `unresolved`: evidence is insufficient to select a canonical value.
+- Separate descriptive term, not a conflict class: **cross-structure discrepancy with unproven semantic equivalence**, a difference between a logical series and a different published structure (such as the Food aggregate vs the Food and Non-alcoholic Beverages division) that no source states to be the same statistic.
 
 These classify evidence; none of them is a licence to overwrite.
 
 ## 5. Evidence matrices
 
-"Role" is the cell's role in the current manifest (owner = canonical window, validation, or n/a = outside the manifest). "Chronology" orders the sampled bulletins. Rows marked ✓ were re-read in the verification pass.
+"Role" is the cell's role in the current manifest (owner = canonical window, validation, or n/a = outside the manifest). "Chronology" orders the sampled bulletins. Rows marked ✓ were re-read from a re-fetched, hash-checked file (final pass, or the Vol 177 remediation check); rows without ✓ are first-pass evidence.
 
 ### 5.1 `index_all_items` 2013-02: 127.32 (A, C) vs 127.30 (B): resolved 127.32
 
@@ -79,7 +88,7 @@ Repetition: A in 15 sampled bulletins, C in 12, B in 22, the narrative baseline 
 | Vol 152 (Dec 2015) | A | 24 | `February 136.92 ...` | **owner** | |
 | Vol 164 (Dec 2016) ✓ | A / C / B | 29 / 30 / 31 | `136.92` / `136.96` / `136.96` | validation | same-publication conflict |
 
-Repetition: A in 19 sampled bulletins (Vol 130 to Vol 191), B in 20, C in 13; A was never corrected. Diagnostic: 7.6 reproduces with either value. **Classification:** `intra_publication_conflict`, persistent across vintages. **Status: resolved by reviewed exception, 136.96.** Basis: the month's own narrative states 136.96 and C agrees. Accepted cell: `zam-cpi-2016-12` table B, `2014 February 136.96 7.6`.
+Repetition: A in 19 sampled bulletins (Vol 130 to Vol 191), B in 20, C in 13; A never changed. Diagnostic: 7.6 reproduces with either value. **Classification:** `intra_publication_conflict`, persistent across vintages. **Status: resolved by reviewed exception, 136.96.** Basis: the month's own narrative states 136.96 and C agrees. Accepted cell: `zam-cpi-2016-12` table B, `2014 February 136.96 7.6`.
 
 ### 5.3 `index_all_items` 2014-08: 143.46 (B, C, S) vs 143.52 (A): **unresolved**
 
@@ -99,15 +108,16 @@ Vol 136 has no narrative sentence and no CPI-trend chart for the index (no "over
 
 | publication | table | page | raw | role |
 |---|---|---|---|---|
-| Vol 167 (Mar 2017) ✓ | H chart labels | 2 | series `CPI ... 189.64 191.28 193.12 193.78`; axis label `193.78` | n/a |
+| Vol 167 (Mar 2017) ✓ | H chart "CONSUMER PRICE INDEX : March 2015 ‐ March 2017" | 2 | series `CPI ... 189.64 191.28 193.12 193.78`, last point on axis `Mar‐17`; axis label `193.78` | n/a |
 | Vol 167 ✓ | A | 22 | `March 193.78 193.74 193.83` (Total, Food, Non-Food) | n/a |
 | Vol 167 ✓ | C | 23 | `March 193.78 193.74 180.27 ...` (All Items, Food division, ...) | n/a |
 | Vol 167 ✓ | B | 24 | `2017 March 193.74 6.7` | n/a |
-| Vol 176 (Dec 2017), Vol 177 (Jan 2018) | H chart | 2, 3 | `... 193.12 193.78 194.48 ...` | n/a |
+| Vol 177 (Jan 2018) ✓ | H chart "Consumer Price Indices (CPI) and Annual Inflation Rates, January 2017- January 2018 (2009=100)" | 3 | `CPI 191.28 193.12 193.78 194.48 ...` under axis `Jan-17 Feb-17 Mar-17 ...` | n/a |
+| Vol 177 ✓ | A / C / B | 24 / 25 / 27 | `March 193.78 193.74 193.83` / `March 193.78 193.74 180.27 ...` / `2017 March 193.74 6.7` | n/a |
 | Vol 201 (Dec 2019) | B `annual_rows` | 32 | `2017 March 193.74 6.7` | validation |
 | Vol 213 (Dec 2020) | A (Annex 1.1) `vertical_labelled` | 42 | `March 193.78 ...` | **owner** |
 
-New in the verification pass: B's 193.74 is exactly the **Food** cell of the same month in A and C (Vol 167 p22, p23), which suggests a column-shift transcription. That is a plausible mechanism, recorded as context only, not as the basis. Diagnostic: 193.78 / 181.68 reproduces the printed 6.7; 193.74 gives 6.6 (non-probative). B prints 193.74 in 11 sampled bulletins and A prints 193.78 in 11; the provincial national total is 193.78 in Vol 189 to Vol 213. **Classification:** `intra_publication_conflict` in the month's own bulletin, persisting; the cross-publication view in the manifest (Vol 201 B vs Vol 213 A) is a symptom of it. **Status: resolved by reviewed exception, 193.78.** Basis: chart labels in three bulletins agree with C; B alone prints 193.74. Accepted cell: `zam-cpi-2020-12` Annex 1.1, `March 193.78`.
+New in the verification pass: B's 193.74 is exactly the **Food** cell of the same month in A and C (Vol 167 p22, p23), which is consistent with a possible copying or column-shift error. This is a possible mechanism only, recorded as context and not as the basis. The source does not say how 193.74 arose. Diagnostic: 193.78 / 181.68 reproduces the printed 6.7; 193.74 gives 6.6 (non-probative). B prints 193.74 in 11 sampled bulletins and A prints 193.78 in 11; the provincial national total is 193.78 in Vol 189 to Vol 213. **Classification:** `intra_publication_conflict` in the month's own bulletin, persisting; the cross-publication view in the manifest (Vol 201 B vs Vol 213 A) is a symptom of it. **Status: resolved by reviewed exception, 193.78.** Decisive basis (all pinned and re-read): the Vol 167 chart (p2) and the Vol 177 chart (p3) label March 2017 as 193.78, and C in Vol 167 (p23) agrees; no printed release statement supports 193.74, which only B prints. Earlier-pass, non-decisive mention: the first pass also noted the same chart series in Vol 176 (Dec 2017). Vol 176's URL, size and hash were not recorded, so it is **not** part of the adjudication basis. Accepted cell: `zam-cpi-2020-12` Annex 1.1, `March 193.78`.
 
 ### 5.5 `index_all_items` 2018-05: 209.83 (C, H, A from Vol 182) vs 209.03 (B), plus 209.08 (A in Vol 181): resolved 209.83
 
@@ -120,7 +130,7 @@ New in the verification pass: B's 193.74 is exactly the **Food** cell of the sam
 | Vol 201 (Dec 2019) | B | 32 | `2018 May 209.03 7.8` | validation |
 | Vol 213 (Dec 2020) | A (Annex 1.1) | 42 | `May 209.83 ...` | **owner** |
 
-Diagnostic: 209.83 / 194.62 reproduces the printed 7.8; 209.03 gives 7.4, and the following year's printed 8.1 also reproduces only with 209.83 (non-probative). B kept 209.03 in 9 sampled bulletins (to Vol 236) and was never corrected; A changed once (209.08 to 209.83, with no notice) and kept the new value. **Classification:** `intra_publication_conflict`. Within it, the A cell is a `silent_restatement` of an `isolated_transcription_candidate` (209.08), and the B cell is an uncorrected persistent outlier. **Status: resolved by reviewed exception, 209.83.** Basis: the month's own chart labels and C state 209.83, and A has printed it from the next bulletin on; only B prints 209.03. Accepted cell: `zam-cpi-2020-12` Annex 1.1, `May 209.83`.
+Diagnostic: 209.83 / 194.62 reproduces the printed 7.8; 209.03 gives 7.4, and the following year's printed 8.1 also reproduces only with 209.83 (non-probative). B kept 209.03 in 9 sampled bulletins (to Vol 236) and never changed; A changed once (209.08 to 209.83, with no notice) and kept the new value. **Classification:** `intra_publication_conflict`. Within it, the A cell is a `silent_restatement` of an `isolated_transcription_candidate` (209.08), and the B cell is an uncorrected persistent outlier. **Status: resolved by reviewed exception, 209.83.** Basis: the month's own chart labels (Vol 181 p3 ✓) and C (Vol 181 p31 ✓) state 209.83, and A has printed it from the next bulletin on (Vol 182 p23 ✓); only B prints 209.03. Accepted cell: `zam-cpi-2020-12` Annex 1.1, `May 209.83`.
 
 ### 5.6 `index_all_items` 2019-02: 220.87 (B, C, H, P) vs 220.88 (A): resolved 220.87
 
@@ -133,7 +143,7 @@ Diagnostic: 209.83 / 194.62 reproduces the printed 7.8; 209.03 gives 7.4, and th
 | Vol 201 | B | 32 | `2019 February 220.87 7.8` | validation |
 | Vol 213 (Dec 2020) | A (Annex 1.1) | 42 | `February 220.88 ...` | **owner** |
 
-A prints 220.88 in 9 sampled bulletins (to Vol 238); B prints 220.87 in 11 (to Vol 246). Diagnostic: both reproduce 7.8. **Classification:** `intra_publication_conflict`, persistent; the difference is 0.01. **Status: resolved by reviewed exception, 220.87.** Basis: chart labels in three bulletins agree with C (and with P and B); only A prints 220.88. Accepted cell: `zam-cpi-2019-12` table B, `2019 February 220.87 7.8`.
+A prints 220.88 in 9 sampled bulletins (to Vol 238); B prints 220.87 in 11 (to Vol 246). Diagnostic: both reproduce 7.8. **Classification:** `intra_publication_conflict`, persistent; the difference is 0.01. **Status: resolved by reviewed exception, 220.87.** Decisive basis: the month's own chart labels (Vol 191 p3 ✓) agree with C (Vol 191 p26 ✓), with P and B also at 220.87; only A prints 220.88. The same chart value in Vol 192 and Vol 201 is first-pass evidence (pinned) and repeats the series; it is not counted as independent. Accepted cell: `zam-cpi-2019-12` table B, `2019 February 220.87 7.8`.
 
 ### 5.7 `index_all_items` 2022-10: 364.26 (B, C, P; A in Vol 236) vs 364.29 (A elsewhere): **unresolved**
 
@@ -148,12 +158,12 @@ A prints 220.88 in 9 sampled bulletins (to Vol 238); B prints 220.87 in 11 (to V
 
 The 2022 layout has no CPI-trend chart, and no narrative sentence or summary table states the October 2022 index in Vol 235 or Vol 236 (the only `364.2x` strings in either file are the table rows above). A prints 364.29 in 9 sampled bulletins but 364.26 once, so A is not stable even against itself. Diagnostic: both reproduce 9.7. **Classification:** `intra_publication_conflict`, with a vintage-unstable A cell. **Status: unresolved.** Missing: a release statement of the October 2022 index, or an official note on A versus B/C. The structural tables alone (C, B and P all at 364.26) would amount to choosing by agreement count.
 
-### 5.8 `index_food` 2023-08: 440.19 vs 440.45: **unresolved**
+### 5.8 `index_food` 2023-08: 440.45 vs 440.19 (both Food aggregate cells, different vintages): **unresolved**
 
 | publication (ref. month) | table | page | raw | role |
 |---|---|---|---|---|
 | Vol 245 (Aug 2023) ✓ | A (Food CPI column) | 22 | `August 404.45 440.45 363.37` | n/a |
-| Vol 245 ✓ | C (division 1, Food and Non-alcoholic Beverages) | 23 | `August 404.45 440.19 292.65 ...` | n/a |
+| Vol 245 ✓ | C (division 1, Food and Non-alcoholic Beverages; a different structure, **not** an observation of `index_food`) | 23 | `August 404.45 440.19 292.65 ...` | n/a |
 | Vol 246, 249, 250 | A / C | 32-33, 50-51, 23-24 | A `440.45`; C `440.19` | Vol 249 A **owner** |
 | Vol 255 (Jun 2024) ✓ | A / C | 24 / 25 | `August 404.45 440.45 363.37` / `Aug 404.45 440.19 ...` | n/a |
 | Vol 261 (Dec 2024) ✓ | A / C | 26 / 27 | `August 404.45 440.19 363.37` / `Aug 404.45 440.19 ...` | n/a |
@@ -161,7 +171,7 @@ The 2022 layout has no CPI-trend chart, and no narrative sentence or summary tab
 
 The A Food cell changed **once**, between Vol 255 (Jun 2024) and Vol 261 (Dec 2024), and has printed 440.19 since; no notice accompanies the change. C never printed 440.45. No narrative or chart states a Food index.
 
-New in the verification pass: in every other month checked, A's Food cell equals C's division-1 cell in the same bulletin (Feb 2014 132.36, Mar 2017 193.74, May 2018 207.61, Feb 2019 217.70, Oct 2022 391.96). So the two behave as the same statistic. But no source states that the aggregate Food index *is* the Food and Non-alcoholic Beverages division (the research keeps them apart, and the weights, 534.85, match without that being stated), so the identity is an empirical pattern, not publication semantics. Diagnostic: 440.19 weights with Non-Food to 404.46 and 440.45 to 404.60, against a printed total of 404.45 (non-probative). **Classification:** `intra_publication_conflict` before Dec 2024, then `silent_restatement`. **Status: unresolved.** Missing: an official statement that the aggregate Food index equals the division index, or a correction notice. If reviewers accept the empirical identity as publication semantics, this becomes the strongest candidate for a reviewed exception (440.19).
+New in the verification pass: in every other month checked, A's Food cell equals C's division-1 cell in the same bulletin (Feb 2014 132.36, Mar 2017 193.74, May 2018 207.61, Feb 2019 217.70, Oct 2022 391.96). The two cells coincide in every month checked, but coincidence is not equivalence. But no source states that the aggregate Food index *is* the Food and Non-alcoholic Beverages division (the research keeps them apart, and the weights, 534.85, match without that being stated), so the identity is an empirical pattern, not publication semantics. Diagnostic: 440.19 weights with Non-Food to 404.46 and 440.45 to 404.60, against a printed total of 404.45 (non-probative). **Classification:** the established conflict is a **cross-publication disagreement between Food aggregate source cells**: A prints 440.45 from Vol 245 to Vol 255 and 440.19 from Vol 261 on, with no notice (`silent_restatement`). The A-vs-C difference inside Vol 245 to Vol 255 is recorded separately as a **cross-structure discrepancy with unproven semantic equivalence**. It is not an `intra_publication_conflict`, because the division series is not treated as another observation of the logical Food index unless ZamStats establishes that equivalence. **Status: unresolved.** Missing: an official statement that the aggregate Food index equals the division index, or a correction notice. If reviewers accept the empirical identity as publication semantics, this becomes the strongest candidate for a reviewed exception (440.19).
 
 ### 5.9 `monthly_inflation_all_items` 2014-12: 0.7 vs 0.8: **unresolved**
 
@@ -199,7 +209,7 @@ Side finding: the December 2014 **index** also has two printed values (145.70 in
 | Vol 238 ✓ | Table 5 | 8 | `Total 1,000.00 2.6 1.7 0.8 0.7 0.8 0.9 0.4 0.3 -0.4 0.2 0.7 1.1 2.1` | n/a |
 | Vol 249 (Dec 2023) | Table 8 | 12 | `Dec-22 0.8` | validation |
 
-BoZ: December 2022 monthly `0.80`, with Food `0.50` and Non-Food `1.10` (matching ZamStats' component cells). Diagnostic: printed indices Nov 366.79 and Dec 369.60 (Vol 237 p29 to p32) give +0.77%. In Vol 237 the Food cell is 0.5 and the Non-Food cell 1.1, so the Total cell of 1.1 repeats the Non-Food value. The narrative in both bulletins that print the table, and the chart, state 0.8; the two tables print 1.1; the later table and BoZ print 0.8. **Classification:** `intra_publication_conflict` (narrative vs table, in Vol 237 and in Vol 238) and `isolated_transcription_candidate` (the Total cell). **Status: resolved by reviewed exception, 0.8.** Basis: the publisher's own narrative in both bulletins states 0.8, the chart agrees, and the later Table 8 prints 0.8. BoZ is recorded but not relied on. Accepted cell: `zam-cpi-2023-12` Table 8, `Dec-22 0.8`. This preserves the known 1.1 / 0.8 disagreement as source evidence; the 1.1 cells are not deleted.
+BoZ: December 2022 monthly `0.80`, with Food `0.50` and Non-Food `1.10` (matching ZamStats' component cells). Diagnostic: printed indices Nov 366.79 and Dec 369.60 (Vol 237 p29 to p32) give +0.77%. In Vol 237 the Food cell is 0.5 and the Non-Food cell 1.1, so the Total cell of 1.1 repeats the Non-Food value. The narrative in both bulletins that print the table, and the chart, state 0.8; the two tables print 1.1; the later table and BoZ print 0.8. **Classification:** `intra_publication_conflict` (narrative vs table, in Vol 237 and in Vol 238) and `isolated_transcription_candidate` (the Total cell). **Status: resolved by reviewed exception, 0.8.** Basis (monthly-rate exception, distinct from the index exceptions): the Vol 237 narrative (p12 ✓) and the Vol 238 narrative (p8 ✓) state 0.8, and the later Vol 249 Table 8 (first-pass evidence; manifest-pinned `zam-cpi-2023-12`) prints `Dec-22 0.8`. The decision does not use the division composite index table. The Vol 237 Figure 4 labels (first pass) and BoZ's 0.80 are recorded as secondary only; neither is relied on. Accepted cell: `zam-cpi-2023-12` Table 8, `Dec-22 0.8`. This preserves the known 1.1 / 0.8 disagreement as source evidence; the 1.1 cells are not deleted.
 
 ## 6. Consolidated matrix
 
@@ -208,21 +218,22 @@ BoZ: December 2022 monthly `0.80`, with Food `0.50` and Non-Food `1.10` (matchin
 | index_all_items | 2013-02 | z2016-12 A 127.32 vs B 127.30 (validation; `vertical_labelled` / `annual_rows`); z2015-12 A owner | 127.32 (A, C, H) / 127.30 (B) | Vol 130 narrative 127.32 | n/a | intra | **resolved 127.32** | H narrative + C |
 | index_all_items | 2014-02 | z2016-12 A 136.92 vs B 136.96; z2015-12 A owner | 136.96 (B, C, S, H) / 136.92 (A) | Vol 130 narrative 136.96 | n/a | intra | **resolved 136.96** | H narrative + C |
 | index_all_items | 2014-08 | z2016-12 A 143.52 vs B 143.46; z2015-12 A owner | 143.46 (B, C, S) / 143.52 (A) | none | n/a | intra | unresolved | only S, shown unreliable |
-| index_all_items | 2017-03 | z2019-12 B 193.74 (validation) vs z2020-12 A 193.78 (owner) | 193.78 (A, C, P, H) / 193.74 (B = Food cell) | charts Vol 167, 176, 177 | n/a | intra (persisting) | **resolved 193.78** | H chart + C |
+| index_all_items | 2017-03 | z2019-12 B 193.74 (validation) vs z2020-12 A 193.78 (owner) | 193.78 (A, C, P, H) / 193.74 (B = Food cell) | charts Vol 167 ✓, 177 ✓ | n/a | intra (persisting) | **resolved 193.78** | H chart + C (Vol 167) |
 | index_all_items | 2018-05 | z2019-12 B 209.03 vs z2020-12 A 209.83 | 209.83 (C, H, A from Vol 182) / 209.03 (B) / 209.08 (A, Vol 181) | chart Vol 181, 182 | n/a | intra + A silent_restatement | **resolved 209.83** | H chart + C |
-| index_all_items | 2019-02 | z2019-12 B 220.87 vs z2020-12 A 220.88 | 220.87 (B, C, P, H) / 220.88 (A) | charts Vol 191, 192, 201 | n/a | intra | **resolved 220.87** | H chart + C |
+| index_all_items | 2019-02 | z2019-12 B 220.87 vs z2020-12 A 220.88 | 220.87 (B, C, P, H) / 220.88 (A) | chart Vol 191 ✓ (repeated in 192, 201, first pass) | n/a | intra | **resolved 220.87** | H chart + C (Vol 191) |
 | index_all_items | 2022-10 | z2023-12 A 364.29 (owner) vs B 364.26; z2025-12 same | 364.26 (B, C, P, A in Vol 236) / 364.29 (A) | none | n/a | intra, A unstable | unresolved | no H |
-| index_food | 2023-08 | z2023-12 A 440.45 (owner) vs z2025-12, z2026-10 A 440.19 | 440.19 (C; A from Vol 261) / 440.45 (A to Vol 255) | none | n/a | intra then silent_restatement | unresolved | no H; A = C identity not stated |
+| index_food | 2023-08 | z2023-12 A 440.45 (owner) vs z2025-12, z2026-10 A 440.19 | Food aggregate (A): 440.45 to Vol 255, 440.19 from Vol 261 (C division 440.19 is a separate structure) | none | n/a | cross-publication disagreement of aggregate cells (silent_restatement); A-vs-C cross-structure discrepancy, equivalence unproven | unresolved | no H; A = C equivalence not stated |
 | monthly_inflation | 2014-12 | z2014-12 0.7 (owner, `vertical_labelled`) vs z2015-12 0.8 (`horizontal_13`) | 0.7 (Vol 140 narrative, table) / 0.8 (Vol 140 S, Vol 141 all, Vol 152) | narratives disagree | 0.70 | intra + silent_restatement | unresolved | H conflicts with itself |
-| monthly_inflation | 2022-12 | z2022-12 Table 8 1.1 (owner) vs z2023-12 0.8 | 0.8 (narratives, chart, later table) / 1.1 (Tables, Vol 237, 238) | narratives 0.8 in two bulletins | 0.80 | intra + isolated_transcription_candidate | **resolved 0.8** | H narrative ×2 + later table |
+| monthly_inflation | 2022-12 | z2022-12 Table 8 1.1 (owner) vs z2023-12 0.8 | 0.8 (narratives, chart, later table) / 1.1 (Tables, Vol 237, 238) | narratives 0.8 in Vol 237 ✓ and Vol 238 ✓ | 0.80 (cross-check only) | intra + isolated_transcription_candidate | **resolved 0.8** | two narratives + Vol 249 Table 8 (no C) |
 
 Explicit revision marker: none for any row.
 
 ## 7. Policy assessment
 
 - **Policy A (explicit source hierarchy): not justified.** No source declares a table authoritative, the odd table changes from month to month, A is itself unstable, and S (the most "headline" table) is demonstrably fallible.
+- **Global latest-publication / revision rule: not justified.** Later vintages sometimes keep a disputed value (2014-02 A, 2018-05 B) and sometimes change it silently (2014-12, 2023-08), so "latest wins" would be choosing by recency.
 - **Policy B (explicit revision rule): not applicable.** No explicit revision marker exists for any of the ten. The later restatements (2014-12, 2023-08 food, 2018-05 A cell) are silent.
-- **Policy C (per-observation reviewed exceptions): justified for six**, each only on the basis in section 5: **a publisher release statement (narrative sentence or chart labels) that agrees with C, with no printed release statement supporting the alternative.** This is deliberately not a global rule. Release statements exist only for some months (narrative index sentences only in some layouts; CPI-trend charts roughly Vol 167 to Vol 201, not in the 2022 layout), and they can disagree with each other (2014-12). Each exception names its accepted cell.
+- **Policy C (per-observation reviewed exceptions): justified for six**, each only on its own basis in section 5. For the five index exceptions, a release statement (narrative sentence or clearly identified chart labels) agrees with C, and no printed release statement supports the alternative. For 2022-12 monthly inflation, two bulletins' narratives and the later Vol 249 Table 8 agree; C plays no part. This is deliberately not a global rule. Release statements exist only for some months (narrative index sentences only in some layouts; CPI-trend charts roughly Vol 167 to Vol 201, not in the 2022 layout), and they can disagree with each other (2014-12). Each exception names its accepted cell.
 - **Policy D (remain unresolved): the right outcome for four** (2014-08 index, 2022-10 index, 2023-08 food index, 2014-12 monthly inflation). Each would be "resolved" by one of the rules ruled out (newer value, more frequent value, recomputation, agreement with another table, BoZ agreement); none of those is used.
 - **A global rule is not justified; per-observation exceptions are safer.** The six exceptions do not share a direction (three accept A, two accept B, one accepts the later bulletin), so any table-based or vintage-based global rule would be wrong for some of them, and it would also silently decide the four unresolved ones.
 
@@ -259,6 +270,14 @@ Evidence that is not a parsed cell (narrative, chart, summary table) can only be
 
 ## 10. Real-import gate
 
+Three separate concerns:
+
+- **Immutable source-evidence persistence**: storing every parsed source cell, including all conflicting cells, may be possible in a later storage slice even while conflicts remain, because it selects nothing.
+- **Canonical resolution / materialization**: must not select a value for an unresolved logical key. Only reviewed registry decisions may designate an accepted cell.
+- **API serving**: must never silently serve one conflicting source value as canonical; an unresolved key is shown as unresolved or "—".
+
+No real import is authorized by this research branch.
+
 - **Four observations remain unresolved**, so a controlled full Phase 1 real import stays **blocked for canonical storage**, unless the storage design preserves the unresolved canonical state and never serves or selects a value for those four keys.
 - Even for the six proposed exceptions, real import is **not** approved: the policy must first pass independent review and be implemented and tested (registry, accepted-cell references, completeness and readiness gates).
 - No conflicting source cell may be deleted or overwritten by any implementation of this research.
@@ -274,7 +293,7 @@ A written clarification from ZamStats would settle all four at once.
 
 ## Appendix A. Official bulletins inspected (PDFs not committed)
 
-Official public URLs on `www.zamstats.gov.zm`, fetched sequentially with an anonymous research User-Agent. All have a text layer. ✓ = fetched again on 2026-12-05 with a matching SHA-256.
+Official public URLs on `www.zamstats.gov.zm`, fetched sequentially with an anonymous research User-Agent. All have a text layer. ✓ = fetched again on 2026-12-05 with a matching SHA-256 (final pass or remediation check); rows without ✓ were recorded in the first pass and not re-fetched.
 
 Additional to the manifest:
 
@@ -301,4 +320,4 @@ Additional to the manifest:
 | 2024 January | `https://www.zamstats.gov.zm/wp-content/uploads/2024/07/Vol_250_of_2024_The_Monthly_January.pdf` | 2,308,667 | `9c4bd7902bcb84bf47ce50324669afb14a155a8adccff5ef0271466099149740` | 23, 24 |
 | 2024 June ✓ | `https://www.zamstats.gov.zm/wp-content/uploads/2024/07/Vol_255_of_2024_The_Monthly_June.pdf` | 2,681,602 | `7f53591aedf790b586ba4d1d6c3510d58ee4440f5a9aef951681e963be519ccc` | 24, 25 |
 
-Manifest PDFs re-verified (URLs, sizes and hashes pinned in `zamstats_cpi_source.py`): ✓ Vol 140 (`zam-cpi-2014-12`, pages 4 to 6, 20, 21, 27), ✓ Vol 152 (`zam-cpi-2015-12`, pages 5, 6, 24, 25, 31), ✓ Vol 164 (`zam-cpi-2016-12`, pages 29 to 31), ✓ Vol 237 (`zam-cpi-2022-12`, pages 12, 13, 29 to 32), ✓ Vol 261 (`zam-cpi-2024-12`, pages 26, 27). The other manifest PDFs and the 26 earlier research PDFs were searched in the first pass only.
+Manifest PDFs re-verified (URLs, sizes and hashes pinned in `zamstats_cpi_source.py`): ✓ Vol 177 (`zam-cpi-2018-01`, 2,231,554 bytes, `e3ebbcf7a87020f2df0b79b60fe96262580187054388a3dabdbcbe5a23f0407e`, pages 3, 24, 25, 27; review remediation check), ✓ Vol 140 (`zam-cpi-2014-12`, pages 4 to 6, 20, 21, 27), ✓ Vol 152 (`zam-cpi-2015-12`, pages 5, 6, 24, 25, 31), ✓ Vol 164 (`zam-cpi-2016-12`, pages 29 to 31), ✓ Vol 237 (`zam-cpi-2022-12`, pages 12, 13, 29 to 32), ✓ Vol 261 (`zam-cpi-2024-12`, pages 26, 27). The other manifest PDFs and the 26 earlier research PDFs were searched in the first pass only. Vol 176 (Dec 2017) was seen in the first pass but its URL, size and hash were not recorded; it is not used as decisive evidence anywhere.
