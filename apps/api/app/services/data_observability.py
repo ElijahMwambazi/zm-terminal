@@ -79,11 +79,20 @@ def validate_error_code(value: object) -> str:
 def _aware_utc(value: object, name: str) -> datetime:
     if not isinstance(value, datetime) or value.utcoffset() is None:
         raise ObservabilityContractError(f"{name} must be a timezone-aware datetime")
-    return value.astimezone(timezone.utc)
+    try:
+        return value.astimezone(timezone.utc)
+    except OverflowError as exc:
+        raise ObservabilityContractError(f"{name} must be representable as a Python UTC datetime") from exc
 
 
 def _optional_utc(value: datetime | None) -> datetime | None:
-    return None if value is None else value.astimezone(timezone.utc)
+    return None if value is None else _aware_utc(value, "decoded timestamp")
+
+
+def _utc_results(connection) -> None:
+    # A valid extreme UTC instant could render as year 0/10000 in another session timezone before psycopg can decode it.
+    # Keep timestamp result rendering UTC for this transaction only; the caller's session setting is restored afterwards.
+    connection.execute(text("SET LOCAL TIME ZONE 'UTC'"))
 
 
 def _strict_id(value: object, name: str) -> int:
@@ -123,14 +132,28 @@ def encode_observation(observation: Observation | None) -> dict:
 
 
 def decode_observation(row) -> Observation | None:
-    """The Observation a row encodes, or None when it has no kind. Rebuilt through ObservationId, so its validation applies again."""
-    kind = row["observation_kind"]
+    """Validate the complete observation shape before rebuilding it through the shared domain constructors."""
+    try:
+        fields = {column: row[column] for column in OBSERVATION_COLUMNS}
+    except (KeyError, TypeError) as exc:
+        raise ObservabilityContractError("observation representation is missing required columns") from exc
+    kind = fields["observation_kind"]
     if kind is None:
+        if any(value is not None for value in fields.values()):
+            raise ObservabilityContractError("an absent observation must have all observation columns NULL")
         return None
-    identity_kind = IdentityKind(kind)
-    key = tuple(row[column] for column in _KEY_COLUMNS[identity_kind])
-    identity = ObservationId(identity_kind, key, row["observation_namespace"])
-    return Observation(identity, _optional_utc(row["observation_published_at"]))
+    try:
+        identity_kind = IdentityKind(kind)
+    except (TypeError, ValueError) as exc:
+        raise ObservabilityContractError("observation representation has an unknown identity kind") from exc
+    used = set(_KEY_COLUMNS[identity_kind])
+    if identity_kind is IdentityKind.ORDINAL:
+        used.add("observation_namespace")
+    if any(fields[column] is not None for column in OBSERVATION_COLUMNS[1:-1] if column not in used):
+        raise ObservabilityContractError("observation representation contains unrelated identity fields")
+    key = tuple(fields[column] for column in _KEY_COLUMNS[identity_kind])
+    identity = ObservationId(identity_kind, key, fields["observation_namespace"])
+    return Observation(identity, _optional_utc(fields["observation_published_at"]))
 
 
 # ----------------------------------------------------------------------------------------------------------------- source checks
@@ -175,6 +198,7 @@ def fetch_latest_source_check(dataset_key: str, source_key: str, *, engine: Engi
     validate_key(dataset_key, "dataset_key")
     validate_key(source_key, "source_key")
     with (engine or get_engine()).connect() as connection:
+        _utc_results(connection)
         row = connection.execute(text(
             f"SELECT checked_at, state, {', '.join(OBSERVATION_COLUMNS)} FROM {_VIEW_LATEST} "
             "WHERE dataset_key = :dataset_key AND source_key = :source_key"
@@ -218,9 +242,11 @@ def finish_ingestion_attempt(attempt_id: int, *, finished_at: datetime, outcome:
     stored result raises ObservabilityConflictError; an unknown attempt or finished_at before started_at raises ObservabilityContractError."""
     params = ingestion_result_row(attempt_id, finished_at, outcome, error_code)
     with (engine or get_engine()).begin() as connection:
+        _utc_results(connection)
         started_at = connection.execute(text(f"SELECT started_at FROM {_TABLE_ATTEMPTS} WHERE id = :id"), {"id": attempt_id}).scalar_one_or_none()
         if started_at is None:
             raise ObservabilityContractError(f"ingestion attempt {attempt_id} does not exist")
+        started_at = _aware_utc(started_at, "attempt started_at")
         if params["finished_at"] < started_at:
             raise ObservabilityContractError(f"ingestion attempt {attempt_id} cannot finish before it started")
         inserted = connection.execute(text(
@@ -231,7 +257,8 @@ def finish_ingestion_attempt(attempt_id: int, *, finished_at: datetime, outcome:
             return True
         stored = connection.execute(text(
             f"SELECT finished_at, outcome, error_code FROM {_TABLE_RESULTS} WHERE attempt_id = :id"), {"id": attempt_id}).one()
-    if (stored.finished_at, stored.outcome, stored.error_code) != (params["finished_at"], params["outcome"], params["error_code"]):
+    if (_aware_utc(stored.finished_at, "stored finished_at"), stored.outcome, stored.error_code) != (
+            params["finished_at"], params["outcome"], params["error_code"]):
         raise ObservabilityConflictError(
             f"ingestion attempt {attempt_id} already has a different terminal result ({stored.outcome}); requested {params['outcome']}")
     return False
@@ -243,6 +270,7 @@ def fetch_ingestion_timestamps(dataset_key: str, source_key: str, *, engine: Eng
     validate_key(dataset_key, "dataset_key")
     validate_key(source_key, "source_key")
     with (engine or get_engine()).connect() as connection:
+        _utc_results(connection)
         row = connection.execute(text(
             f"SELECT (SELECT max(a.started_at) FROM {_TABLE_ATTEMPTS} a WHERE a.dataset_key = :dataset_key AND a.source_key = :source_key) "
             "AS last_attempt_at, "

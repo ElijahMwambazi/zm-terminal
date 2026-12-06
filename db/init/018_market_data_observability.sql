@@ -24,6 +24,13 @@
 -- Grammars (mirrored in data_observability.py): keys ^[a-z0-9][a-z0-9._-]*$ up to 128 characters; error codes
 -- ^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$ up to 64 characters.
 
+-- Python str.strip() blankness, explicitly independent of PostgreSQL locale/[:space:]. The regression suite compares this
+-- entire set with Python's Unicode whitespace set; namespace text itself is preserved, including legitimate non-ASCII letters.
+CREATE OR REPLACE FUNCTION market_data_observability_namespace_nonblank(value TEXT) RETURNS BOOLEAN AS $$
+    SELECT value IS NOT NULL AND btrim(value,
+        U&'\0009\000A\000B\000C\000D\001C\001D\001E\001F\0020\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000') <> ''
+$$ LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp;
+
 CREATE TABLE IF NOT EXISTS market_data_observability_source_checks (
     id BIGSERIAL PRIMARY KEY,
     dataset_key TEXT NOT NULL CONSTRAINT mdo_source_checks_dataset_key
@@ -50,9 +57,14 @@ CREATE TABLE IF NOT EXISTS market_data_observability_source_checks (
         OR (state = 'no_publication' AND observation_kind IS NULL AND error_code IS NULL)
         OR (state = 'error' AND observation_kind IS NULL AND error_code IS NOT NULL)
     ),
-    -- Exactly the identity columns of the kind are set. Without a kind, every observation column (published_at included) is NULL.
-    -- COALESCE(..., false): a CHECK that evaluates to NULL passes, so e.g. a month with a NULL subperiod must be FALSE, not NULL.
-    CONSTRAINT mdo_source_checks_observation_shape CHECK (COALESCE(
+    CONSTRAINT mdo_source_checks_identity_key UNIQUE (id, dataset_key, source_key)  -- target of the attempts' composite link
+);
+-- CREATE TABLE IF NOT EXISTS does not retrofit checks. Replace this named check on every run so original 018 tables converge
+-- too. Existing rows are validated; invalid historical evidence fails the migration transaction, never gets deleted or repaired.
+-- COALESCE(..., false): a NULL CHECK would pass, so e.g. a month with a NULL subperiod must evaluate to FALSE.
+ALTER TABLE market_data_observability_source_checks
+    DROP CONSTRAINT IF EXISTS mdo_source_checks_observation_shape,
+    ADD CONSTRAINT mdo_source_checks_observation_shape CHECK (COALESCE(
         CASE observation_kind
             WHEN 'instant' THEN observation_instant IS NOT NULL AND observation_date IS NULL AND observation_year IS NULL
                 AND observation_subperiod IS NULL AND observation_ordinal IS NULL AND observation_namespace IS NULL
@@ -64,14 +76,13 @@ CREATE TABLE IF NOT EXISTS market_data_observability_source_checks (
                 AND observation_date IS NULL AND observation_ordinal IS NULL AND observation_namespace IS NULL
             WHEN 'year' THEN observation_year IS NOT NULL AND observation_subperiod IS NULL AND observation_instant IS NULL
                 AND observation_date IS NULL AND observation_ordinal IS NULL AND observation_namespace IS NULL
-            WHEN 'ordinal' THEN observation_ordinal IS NOT NULL AND observation_namespace ~ '[^[:space:]]' AND observation_instant IS NULL
+            WHEN 'ordinal' THEN observation_ordinal IS NOT NULL AND market_data_observability_namespace_nonblank(observation_namespace)
+                AND observation_instant IS NULL
                 AND observation_date IS NULL AND observation_year IS NULL AND observation_subperiod IS NULL
             ELSE observation_instant IS NULL AND observation_date IS NULL AND observation_year IS NULL AND observation_subperiod IS NULL
                 AND observation_ordinal IS NULL AND observation_namespace IS NULL AND observation_published_at IS NULL
         END, false)
-    ),
-    CONSTRAINT mdo_source_checks_identity_key UNIQUE (id, dataset_key, source_key)  -- target of the attempts' composite link
-);
+    );
 CREATE INDEX IF NOT EXISTS mdo_source_checks_latest_idx
     ON market_data_observability_source_checks (dataset_key, source_key, checked_at DESC, id DESC);
 
@@ -106,6 +117,42 @@ CREATE TABLE IF NOT EXISTS market_data_observability_ingestion_results (
         (outcome = 'success' AND error_code IS NULL) OR (outcome = 'error' AND error_code IS NOT NULL)
     )
 );
+
+-- Persist only finite values in Python's reconstructible domain: DATE years 1..9999, TIMESTAMPTZ absolute UTC instants
+-- 0001-01-01 00:00:00+00 through 9999-12-31 23:59:59.999999+00 (inclusive). Explicit offsets avoid session-timezone defaults.
+-- Audit columns are included because raw ledger/view readers can expose them too. NULL remains legal only where the table
+-- already permits it. Replacing named checks also converges already-existing 018 tables without rebuilding or deleting rows.
+DO $$
+DECLARE
+    spec record;
+    constraint_name text;
+    lower_bound text;
+    upper_bound text;
+BEGIN
+    FOR spec IN SELECT * FROM (VALUES
+        ('market_data_observability_source_checks', 'checks', 'checked_at', false),
+        ('market_data_observability_source_checks', 'checks', 'observation_instant', false),
+        ('market_data_observability_source_checks', 'checks', 'observation_date', true),
+        ('market_data_observability_source_checks', 'checks', 'observation_published_at', false),
+        ('market_data_observability_source_checks', 'checks', 'recorded_at', false),
+        ('market_data_observability_ingestion_attempts', 'attempts', 'started_at', false),
+        ('market_data_observability_ingestion_attempts', 'attempts', 'recorded_at', false),
+        ('market_data_observability_ingestion_results', 'results', 'attempt_started_at', false),
+        ('market_data_observability_ingestion_results', 'results', 'finished_at', false),
+        ('market_data_observability_ingestion_results', 'results', 'recorded_at', false)
+    ) AS domains(table_name, short_name, column_name, is_date) LOOP
+        constraint_name := 'mdo_' || spec.short_name || '_' || spec.column_name || '_domain';
+        lower_bound := CASE WHEN spec.is_date THEN 'DATE ''0001-01-01'''
+                            ELSE 'TIMESTAMPTZ ''0001-01-01 00:00:00+00''' END;
+        upper_bound := CASE WHEN spec.is_date THEN 'DATE ''9999-12-31'''
+                            ELSE 'TIMESTAMPTZ ''9999-12-31 23:59:59.999999+00''' END;
+        EXECUTE format('ALTER TABLE %I DROP CONSTRAINT IF EXISTS %I, ADD CONSTRAINT %I CHECK '
+                       '(%I IS NULL OR (isfinite(%I) AND %I >= %s AND %I <= %s))',
+                       spec.table_name, constraint_name, constraint_name, spec.column_name, spec.column_name,
+                       spec.column_name, lower_bound, spec.column_name, upper_bound);
+    END LOOP;
+END
+$$;
 
 -- ------------------------------------------------------------------------------------------------ insert-only (every role)
 CREATE OR REPLACE FUNCTION market_data_observability_reject_change() RETURNS trigger AS $$

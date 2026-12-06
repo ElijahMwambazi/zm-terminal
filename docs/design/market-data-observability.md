@@ -91,7 +91,7 @@ used by both `encode_observation` and `decode_observation`:
 | `month` | `observation_year`, `observation_subperiod` | subperiod 1..12 |
 | `quarter` | `observation_year`, `observation_subperiod` | subperiod 1..4 |
 | `year` | `observation_year` | |
-| `ordinal` | `observation_ordinal` (BIGINT), `observation_namespace` | namespace has a non-space character |
+| `ordinal` | `observation_ordinal` (BIGINT), `observation_namespace` | namespace is nonblank under Python `str.strip()` semantics |
 
 - `observation_year` is limited to 1..9999, Python's `MINYEAR..MAXYEAR`.
 - BIGINT is exactly the contract's signed ordinal range, -2^63..2^63-1.
@@ -99,11 +99,39 @@ used by both `encode_observation` and `decode_observation`:
 - The CASE is wrapped in `COALESCE(..., false)`, because a CHECK that evaluates to NULL passes. Without it, a month with a NULL
   subperiod would be accepted.
 
-Decoding rebuilds the identity through `ObservationId(...)`, so the contract's own validation runs again on every read.
+Decoding validates the complete observation representation before rebuilding the identity through `ObservationId(...)`. All unused
+identity fields must be NULL; a NULL kind requires every observation field, including publication time, to be NULL. Missing columns,
+contradictory fields and naive/non-datetime timestamp values fail rather than being discarded or assigned a machine-local timezone.
+
+**Namespace blankness** uses `market_data_observability_namespace_nonblank(TEXT)`, an immutable SQL helper with a pinned search path.
+It trims an explicit set of 29 characters: U+0009–000D, U+001C–001F, U+0020, U+0085, U+00A0, U+1680, U+2000–200A, U+2028,
+U+2029, U+202F, U+205F and U+3000. This set matches Python's whitespace trimming in the supported runtime; tests enumerate the entire
+Python Unicode range to expose future drift. PostgreSQL locale and `[:space:]` are not used. Non-ASCII letters and non-whitespace
+characters remain legal, and namespace text is preserved exactly rather than normalized.
 
 **Instants** keep the foundation's absolute-UTC semantics. `ObservationId` normalizes to UTC, `observation_published_at` is written
 as UTC, and both are converted back to UTC on read, whatever the session time zone is. Equivalent offsets of one instant therefore
 reconstruct the same identity. The two DST-fold readings of one wall-clock time remain distinct instants, one hour apart.
+
+### 7a. Persisted temporal domain and migration convergence
+
+Every DATE/TIMESTAMPTZ column in the three tables, including audit times and the copied attempt start, has a validated database CHECK:
+
+- DATE: finite, from `0001-01-01` through `9999-12-31`, inclusive.
+- TIMESTAMPTZ: finite absolute instants from `0001-01-01 00:00:00+00` through `9999-12-31 23:59:59.999999+00`, inclusive.
+
+The timestamp bounds have explicit UTC offsets; database session timezone does not change the domain. Infinities, BC values and
+finite values outside these bounds are rejected even by direct SQL. These are representation bounds, not a freshness or future-time
+policy. Raw SQL boundary read tests use a UTC session. Adapter transactions that read timestamps explicitly use transaction-local
+UTC result rendering: otherwise a valid extreme UTC instant could render as year 0/10000 in a local session calendar before psycopg
+can decode it. The caller's session timezone is restored afterwards; tests cover the lower boundary with New York and the upper
+boundary with Lusaka session settings.
+
+Re-running 018 replaces the named observation-shape and temporal-domain checks on existing tables, rather than relying on
+`CREATE TABLE IF NOT EXISTS`. It validates existing evidence without rebuilding tables or deleting rows. Existing invalid evidence
+fails the migration transaction; the migration never silently repairs or removes it. Apply the script in one transaction as documented
+in its header. Tests recreate the original constraint contract, preserve valid evidence across convergence and repeat application,
+and verify failure without deletion if old invalid evidence exists.
 
 ## 8. Latest-check ordering
 
@@ -161,6 +189,10 @@ The order rule is `finished_at >= started_at`. The database enforces it without 
 - Any different second result raises `ObservabilityConflictError`, whether it changes success to error or the reverse, the error
   code, or the finish time. Nothing is written.
 - The primary key still blocks a second row from a writer that bypasses the adapter.
+
+Driver-returned start and finish timestamps are normalized to UTC before ordering or replay equality checks. Idempotency compares
+absolute instants, independent of PostgreSQL session timezone or a DST fold; a different absolute instant still conflicts even when
+the local wall-clock representation is identical.
 
 ## 12. Last attempt and last success
 

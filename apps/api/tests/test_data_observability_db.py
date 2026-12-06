@@ -5,18 +5,20 @@ real zm_terminal_app role and the normal database are never touched. Application
 test_application_role_privileges.py (full 001-018 install, where 015 runs before 018 and is then re-run)."""
 
 import secrets
+import re
+import sys
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import create_engine, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from disposable_db import reset_public
 from test_application_role_privileges import drop_role, one
 from app.services import data_observability as obs
-from app.services.data_freshness import Observation, ObservationId, SourceCheck, SourceCheckState
+from app.services.data_freshness import FreshnessContractError, Observation, ObservationId, SourceCheck, SourceCheckState
 from app.services.data_observability import IngestionOutcome, IngestionTimestamps, ObservabilityConflictError, ObservabilityContractError
 
 M018 = Path(__file__).parents[3] / "db/init/018_market_data_observability.sql"
@@ -338,6 +340,28 @@ def test_error_then_success_is_also_a_conflict(db):
         obs.finish_ingestion_attempt(attempt, finished_at=t(1), outcome=IngestionOutcome.SUCCESS, engine=db)
 
 
+def test_terminal_replay_compares_absolute_time_during_a_session_timezone_fold(db):
+    ny = create_engine(db.url, connect_args={"options": "-c timezone=America/New_York"})
+    try:
+        start = datetime(2026, 11, 1, 5, 0, tzinfo=UTC)
+        finish = datetime(2026, 11, 1, 6, 30, tzinfo=UTC)  # 01:30 fold=1, after the fall-back
+        attempt = obs.start_ingestion_attempt(DS, SRC, started_at=start, engine=ny)
+        assert obs.finish_ingestion_attempt(attempt, finished_at=finish, outcome=IngestionOutcome.SUCCESS, engine=ny) is True
+        with ny.connect() as c:
+            stored = one(c, "SELECT finished_at FROM market_data_observability_ingestion_results")
+            assert stored.fold == 1 and stored.utcoffset() == -timedelta(hours=5)
+            assert stored.astimezone(UTC) == finish
+        assert obs.finish_ingestion_attempt(attempt, finished_at=finish, outcome=IngestionOutcome.SUCCESS, engine=ny) is False
+        with pytest.raises(ObservabilityConflictError):  # same wall-clock 01:30, genuinely different absolute instant (fold=0)
+            obs.finish_ingestion_attempt(attempt, finished_at=datetime(2026, 11, 1, 5, 30, tzinfo=UTC),
+                                         outcome=IngestionOutcome.SUCCESS, engine=ny)
+        with ny.connect() as c:
+            assert one(c, "SELECT COUNT(*) FROM market_data_observability_ingestion_results") == 1
+            assert one(c, "SELECT finished_at FROM market_data_observability_ingestion_results").astimezone(UTC) == finish
+    finally:
+        ny.dispose()
+
+
 def test_finishing_an_unknown_attempt_fails(db):
     with pytest.raises(ObservabilityContractError):
         obs.finish_ingestion_attempt(4242, finished_at=t(1), outcome=IngestionOutcome.SUCCESS, engine=db)
@@ -396,3 +420,155 @@ def test_evidence_is_insert_only_even_for_the_admin_role(db, statement):
     assert err.value.orig.sqlstate == "23000" and "insert-only" in str(err.value.orig)
     with db.connect() as c:
         assert [one(c, f"SELECT COUNT(*) FROM {table}") for table in TABLES] == [1, 1, 1]
+
+
+# ------------------------------------------------------------------------------------------------------ temporal domain (raw SQL)
+TEMPORAL_COLUMNS = [
+    (TABLES[0], "checked_at"), (TABLES[0], "observation_instant"), (TABLES[0], "observation_date"),
+    (TABLES[0], "observation_published_at"), (TABLES[0], "recorded_at"),
+    (TABLES[1], "started_at"), (TABLES[1], "recorded_at"),
+    (TABLES[2], "attempt_started_at"), (TABLES[2], "finished_at"), (TABLES[2], "recorded_at"),
+]
+
+
+def raw_temporal(c, table, column, expression, *, boundary=False):
+    """Bypass all adapter validation. Expressions are fixed test literals, never source input."""
+    fixed = "TIMESTAMPTZ '2030-01-03 08:00:00+00'"
+    if table == TABLES[0]:
+        values = {"dataset_key": "'temporal.test'", "source_key": "'test'", "checked_at": fixed, "state": "'no_publication'"}
+        if column in ("observation_instant", "observation_date", "observation_published_at"):
+            values.update(state="'success'", observation_kind="'year'", observation_year="2029")
+            if column != "observation_published_at":
+                values.pop("observation_year")
+                values["observation_kind"] = "'instant'" if column == "observation_instant" else "'date'"
+    elif table == TABLES[1]:
+        values = {"dataset_key": "'temporal.test'", "source_key": "'test'", "started_at": fixed}
+    else:
+        start = expression if boundary and column in ("attempt_started_at", "finished_at") else fixed
+        attempt = one(c, f"INSERT INTO {TABLES[1]} (dataset_key, source_key, started_at) VALUES ('temporal.test','test',{start}) RETURNING id")
+        values = {"attempt_id": str(attempt), "attempt_started_at": start, "finished_at": start, "outcome": "'success'"}
+    values[column] = expression
+    key = "attempt_id" if table == TABLES[2] else "id"
+    event = one(c, f"INSERT INTO {table} ({', '.join(values)}) VALUES ({', '.join(values.values())}) RETURNING {key}")
+    return event, key
+
+
+@pytest.mark.parametrize("table,column", TEMPORAL_COLUMNS)
+def test_every_temporal_column_rejects_infinite_and_out_of_python_range_values(db, table, column):
+    kind = "DATE" if column == "observation_date" else "TIMESTAMPTZ"
+    bad = ("infinity", "-infinity", "10000-01-01", "0001-01-01 BC") if kind == "DATE" else (
+        "infinity", "-infinity", "10000-01-01 00:00:00+00", "0001-01-01 00:00:00+00 BC",
+    )
+    for value in bad:
+        with pytest.raises(IntegrityError) as err:
+            with db.begin() as c:
+                raw_temporal(c, table, column, f"{kind} '{value}'")
+        assert err.value.orig.sqlstate == CHECK_VIOLATION
+    if kind == "TIMESTAMPTZ":
+        # These local years look representable, but their absolute UTC instants fall outside the contract.
+        for value in ("0001-01-01 00:00:00+01", "9999-12-31 23:59:59.999999-01"):
+            with pytest.raises(IntegrityError):
+                with db.begin() as c:
+                    raw_temporal(c, table, column, f"TIMESTAMPTZ '{value}'")
+
+
+@pytest.mark.parametrize("table,column", TEMPORAL_COLUMNS)
+def test_every_temporal_column_accepts_exact_python_boundaries(db, table, column):
+    is_date = column == "observation_date"
+    bounds = (("DATE '0001-01-01'", date.min), ("DATE '9999-12-31'", date.max)) if is_date else (
+        ("TIMESTAMPTZ '0001-01-01 00:00:00+00'", datetime.min.replace(tzinfo=UTC)),
+        ("TIMESTAMPTZ '9999-12-31 23:59:59.999999+00'", datetime.max.replace(tzinfo=UTC)),
+    )
+    for expression, expected in bounds:
+        with db.begin() as c:
+            c.execute(text("SET LOCAL TIME ZONE 'UTC'"))
+            event, key = raw_temporal(c, table, column, expression, boundary=True)
+            assert one(c, f"SELECT {column} FROM {table} WHERE {key}=:event", event=event) == expected
+
+
+@pytest.mark.parametrize("zone,boundary", [
+    ("America/New_York", datetime.min.replace(tzinfo=UTC)),
+    ("Africa/Lusaka", datetime.max.replace(tzinfo=UTC)),
+])
+def test_adapter_reads_extreme_utc_instants_without_overflowing_the_session_calendar(db, zone, boundary):
+    local = create_engine(db.url, connect_args={"options": f"-c timezone={zone}"})
+    try:
+        recorded = SourceCheck(SourceCheckState.SUCCESS, boundary, Observation(ObservationId.instant(boundary), boundary))
+        obs.record_source_check(DS, SRC, recorded, engine=local)
+        assert obs.fetch_latest_source_check(DS, SRC, engine=local) == recorded
+        attempt = obs.start_ingestion_attempt(DS, SRC, started_at=boundary, engine=local)
+        assert obs.finish_ingestion_attempt(attempt, finished_at=boundary, outcome=IngestionOutcome.SUCCESS, engine=local)
+        assert obs.finish_ingestion_attempt(attempt, finished_at=boundary, outcome=IngestionOutcome.SUCCESS, engine=local) is False
+        assert obs.fetch_ingestion_timestamps(DS, SRC, engine=local) == IngestionTimestamps(boundary, boundary)
+        with local.connect() as c:
+            assert one(c, "SHOW TIME ZONE") == zone  # SET LOCAL did not alter the caller's session setting
+    finally:
+        local.dispose()
+
+
+# ----------------------------------------------------------------------------------------------- namespace parity (complete set)
+PYTHON_WHITESPACE = tuple(chr(code) for code in range(sys.maxunicode + 1) if chr(code).strip() == "")
+
+
+@pytest.mark.parametrize("namespace", PYTHON_WHITESPACE + ("".join(PYTHON_WHITESPACE),), ids=ascii)
+def test_sql_namespace_blankness_matches_python_for_every_whitespace_character(db, namespace):
+    with pytest.raises(FreshnessContractError):
+        ObservationId.ordinal(namespace, 1)
+    rejected(db, **SUCCESS, **{**SHAPES["ordinal"], "observation_namespace": namespace})
+
+
+@pytest.mark.parametrize("namespace", ["café", "发布.版本", "\u00a0发布\u3000", "\u200b"])
+def test_non_ascii_and_non_whitespace_namespace_text_is_preserved(db, namespace):
+    identity = ObservationId.ordinal(namespace, 1)
+    obs.record_source_check(DS, SRC, check(0, SourceCheckState.SUCCESS, Observation(identity)), engine=db)
+    assert obs.fetch_latest_source_check(DS, SRC, engine=db).latest_observation.identity == identity
+
+
+# -------------------------------------------------------------------------------------------------------- existing-018 convergence
+def test_rerun_retrofits_original_018_checks_without_rebuilding_or_deleting_evidence(db):
+    seeded(db)
+    with db.begin() as c:
+        role = one(c, "SELECT DISTINCT grantee FROM information_schema.role_table_grants WHERE grantee LIKE 'zm\\_t\\_mdo\\_%'")
+        before = {table: c.execute(text(f"SELECT * FROM {table} ORDER BY 1")).all() for table in TABLES}
+        # Reconstruct the original 018's constraint shape: no temporal domain checks and the locale-based namespace regex.
+        domains = c.execute(text("SELECT conrelid::regclass::text, conname FROM pg_constraint WHERE connamespace='public'::regnamespace "
+                                 "AND conname LIKE 'mdo_%_domain'")).all()
+        assert len(domains) == len(TEMPORAL_COLUMNS)
+        for table, name in domains:
+            c.execute(text(f'ALTER TABLE {table} DROP CONSTRAINT "{name}"'))
+        shape = one(c, "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='mdo_source_checks_observation_shape'")
+        original_shape = re.sub(r"(?:public\.)?market_data_observability_namespace_nonblank\(observation_namespace\)",
+                                "(observation_namespace ~ '[^[:space:]]')", shape)
+        assert original_shape != shape
+        c.execute(text(f"ALTER TABLE {TABLES[0]} DROP CONSTRAINT mdo_source_checks_observation_shape, "
+                       f"ADD CONSTRAINT mdo_source_checks_observation_shape {original_shape}"))
+        c.execute(text("DROP FUNCTION market_data_observability_namespace_nonblank(TEXT)"))
+        with c.begin_nested() as savepoint:
+            raw_temporal(c, TABLES[0], "checked_at", "TIMESTAMPTZ 'infinity'")
+            raw_check(c, **SUCCESS, **{**SHAPES["ordinal"], "observation_namespace": "\u00a0"})
+            savepoint.rollback()  # establish old acceptance without retaining invalid evidence
+        c.execute(text(f"SET LOCAL zm.app_role = '{role}'"))
+        c.execute(text(M018.read_text()))
+        c.execute(text(M018.read_text()))  # idempotent after convergence too
+        assert all(valid for valid, in c.execute(text("SELECT convalidated FROM pg_constraint WHERE connamespace='public'::regnamespace "
+                                                      "AND conname LIKE 'mdo_%_domain'")))
+        assert one(c, "SELECT COUNT(*) FROM pg_constraint WHERE connamespace='public'::regnamespace AND conname LIKE 'mdo_%_domain'") == 10
+        assert {table: c.execute(text(f"SELECT * FROM {table} ORDER BY 1")).all() for table in TABLES} == before
+    with pytest.raises(IntegrityError):
+        with db.begin() as c:
+            raw_temporal(c, TABLES[0], "checked_at", "TIMESTAMPTZ 'infinity'")
+    rejected(db, **SUCCESS, **{**SHAPES["ordinal"], "observation_namespace": "\u00a0"})
+
+
+def test_invalid_historical_evidence_fails_convergence_without_deleting_it(db):
+    with db.begin() as c:
+        role = one(c, "SELECT DISTINCT grantee FROM information_schema.role_table_grants WHERE grantee LIKE 'zm\\_t\\_mdo\\_%'")
+        c.execute(text(f"ALTER TABLE {TABLES[0]} DROP CONSTRAINT mdo_checks_observation_date_domain"))
+        raw_temporal(c, TABLES[0], "observation_date", "DATE '10000-01-01'")
+    with pytest.raises(IntegrityError):
+        with db.begin() as c:
+            c.execute(text(f"SET LOCAL zm.app_role = '{role}'"))
+            c.execute(text(M018.read_text()))
+    with db.connect() as c:
+        assert one(c, f"SELECT COUNT(*) FROM {TABLES[0]}") == 1
+        assert one(c, f"SELECT observation_date::text FROM {TABLES[0]}") == "10000-01-01"

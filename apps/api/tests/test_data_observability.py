@@ -1,6 +1,8 @@
 """Offline unit tests for the observability ledger adapter (no database, no network): validation and the Observation <-> column mapping."""
 
 import ast
+import re
+import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -109,6 +111,60 @@ def test_decoding_revalidates_through_the_contract():
         decode_observation({**encode_observation(Observation(ObservationId.ordinal("ns", 1))), "observation_namespace": " "})
     with pytest.raises(ValueError):
         decode_observation({**encode_observation(None), "observation_kind": "week"})
+
+
+@pytest.mark.parametrize("observation,extra", [
+    (None, {"observation_year": 2026}),
+    (None, {"observation_published_at": T}),
+    (ALL_KINDS[2], {"observation_ordinal": 1}),
+    (ALL_KINDS[2], {"observation_namespace": "ns"}),
+    (ALL_KINDS[4], {"observation_subperiod": 1}),
+    (ALL_KINDS[0], {"observation_date": date(2030, 1, 1)}),
+    (ALL_KINDS[5], {"observation_year": 2029}),
+])
+def test_decoder_rejects_contradictory_unused_fields(observation, extra):
+    with pytest.raises(ObservabilityContractError):
+        decode_observation({**encode_observation(observation), **extra})
+
+
+@pytest.mark.parametrize("column,value", [
+    ("observation_instant", datetime(2030, 1, 3)),
+    ("observation_instant", date(2030, 1, 3)),
+    ("observation_published_at", datetime(2030, 1, 3)),
+    ("observation_published_at", "2030-01-03"),
+])
+def test_decoder_never_guesses_a_timestamp_timezone(column, value):
+    with pytest.raises((ObservabilityContractError, FreshnessContractError)):
+        decode_observation({**encode_observation(ALL_KINDS[0]), column: value})
+
+
+def test_decoder_requires_the_complete_observation_mapping():
+    row = encode_observation(None)
+    del row["observation_year"]
+    with pytest.raises(ObservabilityContractError):
+        decode_observation(row)
+
+
+def test_decoded_check_and_summary_timestamps_require_awareness():
+    with pytest.raises(ObservabilityContractError):
+        source_check_from_row({**encode_observation(None), "state": "no_publication", "checked_at": datetime(2030, 1, 3)})
+    with pytest.raises(ObservabilityContractError):
+        obs._optional_utc(datetime(2030, 1, 3))
+
+
+def test_database_namespace_whitespace_set_matches_the_entire_python_set():
+    sql = (Path(__file__).parents[3] / "db/init/018_market_data_observability.sql").read_text()
+    encoded = re.search(r"btrim\(value,\s*U&'([^']*)'", sql).group(1)
+    assert re.fullmatch(r"(?:\\[0-9A-F]{4})+", encoded)
+    database_set = {chr(int(code, 16)) for code in re.findall(r"\\([0-9A-F]{4})", encoded)}
+    python_set = {chr(code) for code in range(sys.maxunicode + 1) if chr(code).strip() == ""}
+    assert database_set == python_set
+
+
+def test_event_time_must_be_representable_after_utc_conversion():
+    outside = datetime.min.replace(tzinfo=timezone(timedelta(hours=1)))
+    with pytest.raises(ObservabilityContractError):
+        ingestion_result_row(1, outside, IngestionOutcome.SUCCESS, None)
 
 
 def test_encode_refuses_non_observations():
