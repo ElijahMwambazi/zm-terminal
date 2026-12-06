@@ -50,7 +50,10 @@ def _decimal(value: object, name: str, *, allow_zero: bool) -> Decimal:
 def _unix(value: object, name: str) -> datetime:
     if not isinstance(value, str) or not _UNIX_SECONDS.fullmatch(value):
         raise BitstampError(f"Invalid timestamp for {name}")
-    return datetime.fromtimestamp(int(value), timezone.utc)
+    try:  # 12 digits pass the grammar but can lie beyond datetime's range (year > 9999)
+        return datetime.fromtimestamp(int(value), timezone.utc)
+    except (ValueError, OverflowError, OSError) as exc:
+        raise BitstampError(f"Out-of-range timestamp for {name}") from exc
 
 
 def is_btc_stale(observed_at: datetime, now: datetime) -> bool:
@@ -132,7 +135,10 @@ async def _get_json(client: httpx.AsyncClient, url: str, params: dict[str, str] 
     response.raise_for_status()
     if response.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
         raise BitstampError("Expected a JSON response")
-    return response.json()
+    try:  # only the decode of the source body: malformed JSON, invalid UTF-8 or pathological nesting is a source error
+        return response.json()
+    except (ValueError, RecursionError) as exc:
+        raise BitstampError("Invalid JSON response") from exc
 
 
 async def get_bitstamp_btc_quote(*, client: httpx.AsyncClient | None = None) -> BtcUsdQuote:

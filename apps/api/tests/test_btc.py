@@ -4,6 +4,7 @@ import inspect
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, localcontext
 from pathlib import Path
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -159,7 +160,7 @@ def test_http_failure_non_json_and_malformed_json():
         run(get_bitstamp_btc_quote(client=client_for(lambda r: httpx.Response(503))))
     with pytest.raises(BitstampError):
         run(get_bitstamp_btc_quote(client=client_for(lambda r: httpx.Response(200, text="<html>", headers={"content-type": "text/html"}))))
-    with pytest.raises(ValueError):
+    with pytest.raises(BitstampError, match="^Invalid JSON response$"):  # the adapter's own error, never a bare JSONDecodeError
         run(get_bitstamp_btc_quote(client=client_for(lambda r: httpx.Response(200, content=b"{not json", headers={"content-type": "application/json"}))))
 
 
@@ -561,10 +562,26 @@ def engine():
     url = require_test_database_url()
     init = Path(__file__).parents[3] / "db/init"
     eng = create_engine(url)
+    # A non-dry-run import also writes the observability ledger (migration 018, the second producer), so it is installed beside the
+    # BTC table with a throwaway application role (018 fails closed without one). The insert-only ledger is reset by DROP.
+    from test_application_role_privileges import drop_role
+    role = "zm_t_btc_" + uuid4().hex[:8]
+
+    def drop_ledger(c):
+        c.execute(text("DROP VIEW IF EXISTS market_data_observability_latest_source_checks"))
+        c.execute(text("DROP TABLE IF EXISTS market_data_observability_ingestion_results, market_data_observability_ingestion_attempts, "
+                       "market_data_observability_source_checks CASCADE"))
     with eng.begin() as c:
         c.execute(text("DROP TABLE IF EXISTS btc_usd_daily"))
+        drop_ledger(c)
         c.execute(text((init / "010_btc_usd_daily.sql").read_text()))
+        c.execute(text(f"CREATE ROLE {role} LOGIN"))
+        c.execute(text(f"SET LOCAL zm.app_role = '{role}'"))
+        c.execute(text((init / "018_market_data_observability.sql").read_text()))
     yield eng
+    with eng.begin() as c:
+        drop_ledger(c)
+    drop_role(eng, role)
     eng.dispose()
 
 
