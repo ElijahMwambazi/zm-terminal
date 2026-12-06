@@ -105,6 +105,7 @@ def _strict_id(value: object, name: str) -> int:
 # The single authoritative mapping. Every identity kind lists the columns its key occupies, in key order; all other identity columns are NULL.
 OBSERVATION_COLUMNS = ("observation_kind", "observation_instant", "observation_date", "observation_year", "observation_subperiod",
                        "observation_ordinal", "observation_namespace", "observation_published_at")
+REQUIRED_OBSERVATION_COLUMNS = frozenset(OBSERVATION_COLUMNS)  # all present on decode, unused ones explicitly None
 _KEY_COLUMNS = {
     IdentityKind.INSTANT: ("observation_instant",),
     IdentityKind.DATE: ("observation_date",),
@@ -132,11 +133,20 @@ def encode_observation(observation: Observation | None) -> dict:
 
 
 def decode_observation(row) -> Observation | None:
-    """Validate the complete observation shape before rebuilding it through the shared domain constructors."""
+    """Validate the complete observation shape before rebuilding it through the shared domain constructors.
+
+    The representation is fixed-width: every column in REQUIRED_OBSERVATION_COLUMNS must be PRESENT (unused ones explicitly None).
+    Presence is decided by the mapping's keys(), never by indexing, so a mapping whose __getitem__ manufactures defaults (defaultdict,
+    custom mappings) cannot hide a missing column, and the caller's mapping is never mutated by probing. Any object with keys() and
+    __getitem__ works: dict, SQLAlchemy RowMapping, defaultdict, custom mappings."""
     try:
-        fields = {column: row[column] for column in OBSERVATION_COLUMNS}
-    except (KeyError, TypeError) as exc:
-        raise ObservabilityContractError("observation representation is missing required columns") from exc
+        present = set(row.keys())
+    except (AttributeError, TypeError) as exc:
+        raise ObservabilityContractError("observation representation must be a mapping") from exc
+    missing = REQUIRED_OBSERVATION_COLUMNS - present
+    if missing:
+        raise ObservabilityContractError(f"observation representation is missing required columns: {sorted(missing)}")
+    fields = {column: row[column] for column in OBSERVATION_COLUMNS}  # every key is known present: no default can be produced
     kind = fields["observation_kind"]
     if kind is None:
         if any(value is not None for value in fields.values()):

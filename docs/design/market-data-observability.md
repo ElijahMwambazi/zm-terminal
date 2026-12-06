@@ -102,6 +102,9 @@ used by both `encode_observation` and `decode_observation`:
 Decoding validates the complete observation representation before rebuilding the identity through `ObservationId(...)`. All unused
 identity fields must be NULL; a NULL kind requires every observation field, including publication time, to be NULL. Missing columns,
 contradictory fields and naive/non-datetime timestamp values fail rather than being discarded or assigned a machine-local timezone.
+The representation is fixed-width: every observation column must be present, unused ones as explicit NULL. Presence is judged by
+the mapping's keys, never by indexing, so a default-producing mapping (`defaultdict`, a custom mapping) cannot hide a missing column and
+is never mutated by the decoder.
 
 **Namespace blankness** uses `market_data_observability_namespace_nonblank(TEXT)`, an immutable SQL helper with a pinned search path.
 It trims an explicit set of 29 characters: U+0009–000D, U+001C–001F, U+0020, U+0085, U+00A0, U+1680, U+2000–200A, U+2028,

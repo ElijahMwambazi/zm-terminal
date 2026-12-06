@@ -3,6 +3,7 @@
 import ast
 import re
 import sys
+from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -143,6 +144,87 @@ def test_decoder_requires_the_complete_observation_mapping():
     del row["observation_year"]
     with pytest.raises(ObservabilityContractError):
         decode_observation(row)
+
+
+class DefaultingMapping:
+    """A custom mapping whose __getitem__ manufactures None for any key, while keys() reports only real membership."""
+
+    def __init__(self, data):
+        self._data = dict(data)
+        self.probed = []
+
+    def keys(self):
+        return self._data.keys()
+
+    def __contains__(self, key):
+        return key in self._data
+
+    def __getitem__(self, key):
+        if key not in self._data:
+            self.probed.append(key)
+        return self._data.get(key)
+
+
+VALID_MONTH = Observation(ObservationId.month(2026, 11))
+
+
+def test_required_columns_are_exactly_the_representation():
+    assert obs.REQUIRED_OBSERVATION_COLUMNS == set(obs.OBSERVATION_COLUMNS) == set(encode_observation(None))
+    assert set(encode_observation(VALID_MONTH)) == obs.REQUIRED_OBSERVATION_COLUMNS
+
+
+@pytest.mark.parametrize("missing", ["observation_ordinal", "observation_subperiod", "observation_kind", "observation_published_at",
+                                     "observation_instant", "observation_date", "observation_year", "observation_namespace"])
+def test_default_producing_defaultdict_cannot_hide_a_missing_column_and_is_not_mutated(missing):
+    row = defaultdict(lambda: None, encode_observation(VALID_MONTH))
+    del row[missing]
+    assert missing not in row
+    snapshot = dict(row)
+    with pytest.raises(ObservabilityContractError, match="missing required columns"):
+        decode_observation(row)
+    assert missing not in row and dict(row) == snapshot and len(row) == len(obs.OBSERVATION_COLUMNS) - 1
+
+
+def test_missing_required_for_kind_field_fails_before_identity_construction(monkeypatch):
+    row = defaultdict(lambda: None, encode_observation(VALID_MONTH))
+    del row["observation_subperiod"]
+    def boom(*args, **kwargs):
+        raise AssertionError("ObservationId must not be constructed for an incomplete representation")
+    monkeypatch.setattr(obs, "ObservationId", boom)
+    with pytest.raises(ObservabilityContractError):
+        decode_observation(row)
+
+
+@pytest.mark.parametrize("missing", ["observation_kind", "observation_published_at"])
+def test_missing_kind_or_publication_fails_even_when_the_value_would_be_none(missing):
+    for observation in (None, VALID_MONTH):  # both encode published_at as None; kind is None for an absent observation
+        row = encode_observation(observation)
+        assert row[missing] is None or missing == "observation_kind"
+        del row[missing]
+        with pytest.raises(ObservabilityContractError):
+            decode_observation(row)
+
+
+def test_custom_defaulting_mapping_is_judged_by_its_keys_not_its_getitem():
+    complete = DefaultingMapping(encode_observation(VALID_MONTH))
+    assert decode_observation(complete) == VALID_MONTH and complete.probed == []
+    partial = DefaultingMapping({k: v for k, v in encode_observation(VALID_MONTH).items() if k != "observation_ordinal"})
+    with pytest.raises(ObservabilityContractError):
+        decode_observation(partial)
+    assert partial.probed == []  # the missing key was never even requested
+
+
+def test_plain_dict_and_complete_defaultdict_still_decode():
+    for observation in ALL_KINDS:
+        assert decode_observation(encode_observation(observation)) == observation
+        assert decode_observation(defaultdict(lambda: None, encode_observation(observation))) == observation
+    assert decode_observation(encode_observation(None)) is None
+
+
+@pytest.mark.parametrize("not_a_mapping", [None, 5, "observation_kind", [("observation_kind", None)], ("a", "b")])
+def test_non_mappings_fail_closed(not_a_mapping):
+    with pytest.raises(ObservabilityContractError):
+        decode_observation(not_a_mapping)
 
 
 def test_decoded_check_and_summary_timestamps_require_awareness():
