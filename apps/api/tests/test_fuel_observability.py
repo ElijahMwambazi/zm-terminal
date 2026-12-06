@@ -5,12 +5,14 @@ httpx.MockTransport; the ledger and the Fuel store are replaced by a recorder, s
 real-PostgreSQL proof is in test_fuel_observability_db.py."""
 
 import asyncio
+import decimal
 import inspect
 import io
 import struct
 import threading
 import zipfile
 from datetime import date, datetime, timezone
+from decimal import Decimal
 
 import httpx
 import pytest
@@ -165,6 +167,27 @@ def outer_zip(*, flag=None, method=None, corrupt=False) -> bytes:
     return bytes(b)
 
 
+def bad_utf8_name_zip(name: bytes, payload: bytes) -> bytes:
+    """A one-member ZIP whose member name is flagged UTF-8 (general-purpose bit 11, 0x800) but holds invalid UTF-8 bytes in both
+    the local and the central header: zipfile fails decoding the name while it reads the directory."""
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as z:
+        z.writestr("Q" * len(name), payload)
+    b = bytearray(out.getvalue())
+    for header, flag_at, name_at in ((0, 6, 30), (b.rfind(b"PK\x01\x02"), 8, 46)):
+        struct.pack_into("<H", b, header + flag_at, struct.unpack_from("<H", b, header + flag_at)[0] | 0x800)
+        b[header + name_at:header + name_at + len(name)] = name
+    return bytes(b)
+
+
+A_URL = "https://www.erb.org.zm/wp-content/uploads/files/PUMP-AND-WHOLESALE-PRICES-A.zip"
+B_URL = "https://www.erb.org.zm/wp-content/uploads/files/PUMP-AND-WHOLESALE-PRICES-B.zip"
+SAME_DATE = "2026-10-01T10:00:00"
+AMBIGUOUS = [{"date": SAME_DATE, "source_url": A_URL}, {"date": SAME_DATE, "source_url": B_URL}]
+BAD_OUTER = bad_utf8_name_zip(b"x\xff.xlsx", workbook(retail=ARCHIVE))
+BAD_INNER = zip_of({"x.xlsx": bad_utf8_name_zip(b"[Content_Types\xff.xml", b"<x/>")})
+
+
 MEMBER_FAILURES = {"encrypted": {"flag": 1}, "unsupported-method": {"method": 99}, "bzip2-garbage": {"method": 12},
                    "corrupt-deflate": {"corrupt": True}}
 
@@ -207,6 +230,67 @@ def test_the_newest_well_formed_candidate_is_selected_and_non_candidates_are_ign
                {"date": "not even a date", "source_url": "https://www.erb.org.zm/other.zip"}]  # not a candidate: never parsed
     assert run(erb_fuel.fetch_archive(serving(listing=listing)))[1] == URL
     assert run(erb_fuel.fetch_archive(serving(listing=[*LISTING, {"date": "2026-12-01T00:00:00", "source_url": OLDER}])))[1] == OLDER
+
+
+@pytest.mark.parametrize("listing", [AMBIGUOUS, AMBIGUOUS[::-1]], ids=["A-then-B", "B-then-A"])
+def test_distinct_archives_at_the_newest_date_are_ambiguous_whatever_the_listing_order(listing):
+    seen = []
+    with pytest.raises(FuelArchiveError, match="^Ambiguous newest ERB fuel archive$") as raised:
+        run(erb_fuel.fetch_archive(serving(listing=listing, seen=seen)))
+    assert "erb.org.zm" not in str(raised.value)
+    assert len(seen) == 1 and "wp-json" in seen[0]  # neither ambiguous archive is downloaded
+
+
+def test_an_exact_duplicate_entry_is_not_ambiguous():
+    seen = []
+    duplicate = [{"date": SAME_DATE, "source_url": A_URL}, {"date": SAME_DATE, "source_url": A_URL}]
+    assert run(erb_fuel.fetch_archive(serving(listing=duplicate, seen=seen)))[1] == A_URL
+    assert len(seen) == 2
+
+
+def test_an_older_archive_sharing_no_date_with_the_newest_is_not_ambiguous():
+    listing = [*AMBIGUOUS, {"date": "2026-10-02T00:00:00", "source_url": URL}]  # the tie is not at the newest date
+    assert run(erb_fuel.fetch_archive(serving(listing=listing)))[1] == URL
+
+
+def test_a_large_general_value_normalizes_exactly():
+    assert normalize_price(1e26, "General") == Decimal("100000000000000000000000000.00")
+    assert str(normalize_price(1e26, "General")) == "100000000000000000000000000.00"
+
+
+@pytest.mark.parametrize("prec", [1, 3, 28, 400])
+def test_general_normalization_does_not_depend_on_the_ambient_decimal_context(prec):
+    expected = {(1e26, "General"): "100000000000000000000000000.00", (1234.5, "General"): "1234.50", (5, "General"): "5.00",
+                (0.5, "General"): "0.50", (3.123456, "General"): "3.123456", (31.46, "0.00"): "31.46"}
+    with decimal.localcontext() as ctx:
+        ctx.prec = prec
+        assert {k: str(normalize_price(*k)) for k in expected} == expected
+        assert decimal.getcontext().prec == prec  # never changed by the normalizer
+    assert decimal.getcontext().prec == 28
+
+
+def test_a_large_general_cell_survives_beside_its_siblings():
+    october = (2026, "October", 1e26, 33.27, 29.76, 31.85, 33.27)
+    rows, stats = parse_workbook(workbook(retail=[*ARCHIVE[:9], october], fmt="General"))
+    oct_rows = {r.product: r.price_zmw for r in rows if r.effective_date == date(2026, 10, 1)}
+    assert oct_rows == {"PETROL": Decimal("100000000000000000000000000.00"), "DIESEL": Decimal("33.27"),
+                        "KEROSENE": Decimal("29.76"), "JET_A1": Decimal("31.85"), "LSGO": Decimal("33.27")}
+    assert (stats.invalid_value_cells, len(rows)) == (0, 50)
+
+
+def test_corrupt_utf8_member_names_are_bounded_at_each_zip_boundary():
+    with pytest.raises(FuelArchiveError, match="^Archive could not be read$") as outer:
+        erb_fuel._extract_xlsx(BAD_OUTER)
+    with pytest.raises(FuelArchiveError, match="^Workbook could not be read$") as inner:
+        erb_fuel._extract_xlsx(BAD_INNER)
+    for raised in (outer, inner):
+        assert type(raised.value) is FuelArchiveError and isinstance(raised.value.__cause__, UnicodeDecodeError)
+        assert "\\xff" not in str(raised.value) and "Content_Types" not in str(raised.value)
+
+
+def test_valid_unicode_member_names_are_still_extracted():
+    xlsx = workbook(retail=ARCHIVE)
+    assert erb_fuel._extract_xlsx(zip_of({"Prix_ÉRB_2026_ľ.xlsx": xlsx})) == xlsx
 
 
 @pytest.mark.parametrize("fmt", ["0.00", "General"])
@@ -350,6 +434,9 @@ INVALID_SOURCES = {
     "corrupt-xlsx": lambda: serving(zip_of({"x.xlsx": b"PK\x03\x04 corrupt"})),
     "structural": lambda: serving(zip_of({"x.xlsx": workbook(retail=ARCHIVE, retail_name="Prices")})),
     "all-unusable": lambda: serving(archive(retail=[(2026, "October", "-", "-", "-", "-", "-")])),
+    "ambiguous-newest-archive": lambda: serving(listing=AMBIGUOUS),
+    "outer-bad-utf8-name": lambda: serving(BAD_OUTER),
+    "inner-bad-utf8-name": lambda: serving(BAD_INNER),
 }
 
 
@@ -375,6 +462,22 @@ def test_an_oversized_number_cell_is_not_a_source_error(monkeypatch):
     result = importing(http=serving(zip_of({"x.xlsx": huge_integer_cell_xlsx()})), clock=Clock(T1, T2, T3))
     assert result["invalid_value_cells"] == 1
     assert ledger.events[0] == check(SourceCheckState.SUCCESS, T1, OCT)  # the other October products survive
+
+
+def test_a_large_general_value_takes_the_normal_lifecycle(monkeypatch):
+    ledger = Ledger(monkeypatch)
+    october = (2026, "October", 1e26, 33.27, 29.76, 31.85, 33.27)
+    xlsx = workbook(retail=[*ARCHIVE[:9], october], fmt="General")
+    result = importing(date(2026, 10, 1), date(2026, 10, 31), http=serving(zip_of({"x.xlsx": xlsx})), clock=Clock(T1, T2, T3))
+    assert (result["in_range"], result["invalid_value_cells"]) == (5, 0)
+    assert ledger.events == [check(SourceCheckState.SUCCESS, T1, OCT), ("attempt", *PAIR, T2, 101),
+                             ("save", [(2026, 10)], 5, URL, NOW), ("finish", 202, T3, IngestionOutcome.SUCCESS, None)]
+
+
+def test_a_valid_unicode_member_name_takes_the_normal_lifecycle(monkeypatch):
+    ledger = Ledger(monkeypatch)
+    importing(http=serving(zip_of({"Prix_ÉRB_2026_ľ.xlsx": workbook(retail=ARCHIVE)})), clock=Clock(T1, T2, T3))
+    assert ledger.names() == ["check", "attempt", "save", "finish"] and ledger.events[0][3].state is SourceCheckState.SUCCESS
 
 
 # -------------------------------------------------------------------------------------------------------------- range errors

@@ -32,7 +32,7 @@ import zipfile
 import zlib
 from dataclasses import dataclass
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Context, Decimal
 from urllib.parse import urlsplit
 
 import httpx
@@ -55,8 +55,11 @@ PRODUCT_COLUMNS = {  # header -> (product, unit)
     "Kerosene (K/L)": ("KEROSENE", "litre"), "Jet A-1 (K/L)": ("JET_A1", "litre"),
     "Low Sulphur Gas oil (K/L)": ("LSGO", "litre"),
 }
-# Failures zipfile raises while decoding a member (beyond BadZipFile): encrypted entries, unsupported or corrupt compression.
-_ZIP_MEMBER_ERRORS = (zipfile.BadZipFile, zlib.error, lzma.LZMAError, EOFError, OSError, RuntimeError, NotImplementedError)
+# Failures zipfile raises on source-controlled bytes (beyond BadZipFile): a UTF-8-flagged member name that is not UTF-8 (raised
+# while the directory is read), encrypted entries, unsupported or corrupt compression. Never ValueError at large: our own
+# FuelArchiveError is one and must pass through unchanged.
+_ZIP_ERRORS = (zipfile.BadZipFile, UnicodeDecodeError, zlib.error, lzma.LZMAError, EOFError, OSError, RuntimeError,
+               NotImplementedError)
 _MEDIA_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}")  # WordPress "date" (site-local, no zone)
 IGNORED_COLUMNS = {"HFO (Kg/L)", "LPG (Kg/L)", "Bitumen (Kg/L)"}  # unit is ambiguous; not modelled
 SHEETS = {  # stripped sheet name -> price_type
@@ -127,7 +130,11 @@ def normalize_price(value: object, number_format: str) -> Decimal | None:
         price = Decimal(f"{number:.15g}")
         if price.as_tuple().exponent < -8:
             raise _InvalidValue("Unexpected decimal precision")
-        return price if price.as_tuple().exponent <= -2 else price.quantize(Decimal("0.01"))
+        if price.as_tuple().exponent <= -2:
+            return price
+        # Padding to two places is exact; a local context sized to the result keeps it independent of the ambient Decimal
+        # context (the default 28 digits cannot hold 1e26 at two places, and a caller may have lowered the precision).
+        return price.quantize(Decimal("0.01"), context=Context(prec=price.adjusted() + 3))
     raise FuelArchiveError("Unexpected number format")
 
 
@@ -265,8 +272,12 @@ async def fetch_archive(client: httpx.AsyncClient) -> tuple[bytes, str]:
     ]
     if not candidates:
         raise FuelArchiveError("Official archive not found")
-    dated = [(_media_date(i), i) for i in candidates]
-    url = max(dated, key=lambda pair: pair[0])[1]["source_url"]
+    dated = [(_media_date(i), i["source_url"]) for i in candidates]
+    newest = max(when for when, _ in dated)
+    urls = {u for when, u in dated if when == newest}  # an exact duplicate entry (same URL, same date) is harmless
+    if len(urls) != 1:  # distinct archives at the newest date: never decided by listing order, nothing is downloaded
+        raise FuelArchiveError("Ambiguous newest ERB fuel archive")
+    url = urls.pop()
     data = bytearray()
     async with client.stream("GET", url, timeout=ERB_TIMEOUT_SECONDS,
                              headers={"User-Agent": ERB_USER_AGENT}) as response:
@@ -287,12 +298,12 @@ def _extract_xlsx(zip_bytes: bytes) -> bytes:
             if files[0].file_size > MAX_XLSX_BYTES:
                 raise FuelArchiveError("Workbook is larger than expected")
             data = archive.read(files[0])
-    except _ZIP_MEMBER_ERRORS as exc:
+    except _ZIP_ERRORS as exc:
         raise FuelArchiveError("Archive could not be read") from exc
     try:  # guard against a decompression bomb inside the workbook itself
         with zipfile.ZipFile(io.BytesIO(data)) as workbook:
             if sum(i.file_size for i in workbook.infolist()) > MAX_UNCOMPRESSED_BYTES:
                 raise FuelArchiveError("Workbook is larger than expected")
-    except zipfile.BadZipFile as exc:
+    except _ZIP_ERRORS as exc:
         raise FuelArchiveError("Workbook could not be read") from exc
     return data

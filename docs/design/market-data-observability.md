@@ -638,10 +638,18 @@ storage.
 - Media-date selection: candidates were ranked by `str(item["date"])`, so a missing (`"None"`), non-ISO or non-string date silently
   beat the real newest archive. A candidate's date must now be a valid WordPress `YYYY-MM-DDTHH:MM:SS` datetime, otherwise
   "Unexpected media listing date" (fail closed). Valid dates are compared as datetimes, which matches their former string order.
+  If the newest validated datetime belongs to two or more **distinct** archive URLs, the choice would depend on listing order, so the
+  fetch fails closed with "Ambiguous newest ERB fuel archive" (no URL in the message) before either archive is downloaded. Repeated
+  entries for the exact same URL and date are harmless and select that URL.
 - `normalize_price`: an integer too large for a float raised `OverflowError` out of `parse_workbook`. It is now a counted invalid
   cell, not a whole-archive failure.
 - Archive member decoding: encrypted members, unsupported compression and corrupt deflate or bzip2 streams raised `RuntimeError`,
   `NotImplementedError`, `OSError` or `zlib.error`. They are now "Archive could not be read".
+- ZIP metadata: a member name flagged UTF-8 but holding invalid UTF-8 raised `UnicodeDecodeError` while zipfile read the directory.
+  This happened in the outer archive and in the embedded XLSX's own ZIP (the decompression-bomb guard opens it). It is now "Archive
+  could not be read" for the outer archive and "Workbook could not be read" for the embedded XLSX, without the name. Valid Unicode
+  member names are unaffected.
+- Both are `source.invalid_response`, never `source.http_error`.
 - The workbook is closed after parsing, on success and on a layout failure. Semantic validation is not inside a library catch.
 
 The parser loads in full (not read-only) mode, so malformed worksheet XML already failed inside `load_workbook` as "Workbook could not

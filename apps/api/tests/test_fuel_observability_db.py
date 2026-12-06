@@ -16,7 +16,7 @@ from app.services.data_observability import IngestionTimestamps, fetch_ingestion
 from app.services.erb_fuel import FuelArchiveError, FuelRow
 from app.services.fuel_store import FuelConflictError, save_fuel_prices
 from test_application_role_privileges import make_env
-from test_fuel import NOW, zip_of
+from test_fuel import NOW, workbook, zip_of
 from test_fuel_observability import ARCHIVE, INVALID_SOURCES, JAN_TO_MAR, URL, archive, serving
 
 UTC = timezone.utc
@@ -111,7 +111,8 @@ def test_a_conflict_rolls_back_fuel_and_keeps_check_attempt_and_store_conflict(e
             assert not [v for v in cells if isinstance(v, Decimal)] and "erb.org.zm" not in repr(cells)
 
 
-@pytest.mark.parametrize("name", ["malformed-json", "malformed-date", "member-corrupt-deflate", "all-unusable"])
+@pytest.mark.parametrize("name", ["malformed-json", "malformed-date", "member-corrupt-deflate", "all-unusable",
+                                  "ambiguous-newest-archive", "outer-bad-utf8-name", "inner-bad-utf8-name"])
 def test_source_errors_are_recorded_without_attempts_or_fuel_rows(env, name):
     with pytest.raises(FuelArchiveError):
         importing(env, http=INVALID_SOURCES[name](), events=(at(0, 1),))
@@ -122,6 +123,19 @@ def test_source_errors_are_recorded_without_attempts_or_fuel_rows(env, name):
     with pytest.raises(FuelArchiveError):  # the same source in a dry run: it still fails, and records nothing more
         importing(env, http=INVALID_SOURCES[name](), dry_run=True)
     assert len(ledger(env)[0]) == 1
+
+
+def test_a_large_general_value_is_stored_exactly_with_a_normal_lifecycle(env):
+    october = (2026, "October", 1e26, 33.27, 29.76, 31.85, 33.27)
+    xlsx = workbook(retail=[*ARCHIVE[:9], october], fmt="General")
+    result = importing(env, date(2026, 10, 1), date(2026, 10, 31), http=serving(zip_of({"x.xlsx": xlsx})),
+                       events=(at(0, 1), at(0, 2), at(0, 3)))
+    assert result["inserted"] == 5
+    stored = {r.product: r.price_zmw for r in fuel_rows(env)}
+    assert stored["PETROL"] == Decimal("100000000000000000000000000.00") and stored["DIESEL"] == Decimal("33.27")
+    checks, attempts, results = ledger(env)
+    assert [(c.state, c.observation_year, c.observation_subperiod) for c in checks] == [("success", 2026, 10)]
+    assert [(r.outcome, r.error_code) for r in results] == [("success", None)] and attempts[0].source_check_id == checks[0].id
 
 
 def test_a_source_failure_after_a_success_becomes_the_latest_evidence(env):
