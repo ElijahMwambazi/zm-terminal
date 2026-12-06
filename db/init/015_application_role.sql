@@ -10,6 +10,8 @@
 --     need (candidate review fields, publication/import status). No DELETE, TRUNCATE, REFERENCES or TRIGGER, no DDL.
 --   * Bank FX tables (migration 017, when present): SELECT and INSERT only, like the Energy source tables: append-only source snapshots,
 --     no UPDATE, DELETE, TRUNCATE, REFERENCES or TRIGGER. (017 also grants its own objects itself because it runs after this script.)
+--   * Market data observability tables (migration 018, when present): SELECT and INSERT only: an append-only evidence ledger, no UPDATE,
+--     DELETE, TRUNCATE, REFERENCES or TRIGGER. (018 also grants its own objects itself because it runs after this script.)
 --   * views: SELECT. sequences: USAGE, SELECT. Never ownership. No password here: db/init/016_application_role_password.sh sets it.
 -- The role is created with LOGIN but no password, so it cannot authenticate over password auth until one is set.
 -- Idempotent. Re-run it after applying a later migration (e.g. 014 on an existing database) so the new objects are granted:
@@ -90,7 +92,7 @@ BEGIN
             EXECUTE format('REVOKE ALL ON %I.%I FROM %I', sch, rel.relname, app_role);
             IF rel.relkind = 'v' THEN
                 EXECUTE format('GRANT SELECT ON %I.%I TO %I', sch, rel.relname, app_role);
-            ELSIF rel.relname LIKE 'energy\_%' OR rel.relname LIKE 'bank\_fx\_%' THEN
+            ELSIF rel.relname LIKE 'energy\_%' OR rel.relname LIKE 'bank\_fx\_%' OR rel.relname LIKE 'market\_data\_observability\_%' THEN
                 EXECUTE format('GRANT SELECT, INSERT ON %I.%I TO %I', sch, rel.relname, app_role);
             ELSE
                 EXECUTE format('GRANT SELECT, INSERT, UPDATE ON %I.%I TO %I', sch, rel.relname, app_role);

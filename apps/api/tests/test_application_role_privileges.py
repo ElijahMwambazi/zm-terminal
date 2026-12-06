@@ -29,6 +29,10 @@ ENERGY = ("energy_generation_group_totals", "energy_generation_observations", "e
 ENERGY_VIEWS = ("energy_publication_current_imports", "energy_generation_canonical")
 BANK_FX = ("bank_fx_snapshots", "bank_fx_rates")
 BANK_FX_VIEWS = ("bank_fx_canonical_snapshots",)
+OBSERVABILITY = ("market_data_observability_source_checks", "market_data_observability_ingestion_attempts",
+                 "market_data_observability_ingestion_results")
+OBSERVABILITY_VIEWS = ("market_data_observability_latest_source_checks",)
+OBSERVABILITY_SEQUENCES = ("market_data_observability_source_checks_id_seq", "market_data_observability_ingestion_attempts_id_seq")
 INSUFFICIENT_PRIVILEGE = "42501"
 
 
@@ -506,7 +510,8 @@ def test_existing_fx_application_behaviour_works_as_the_application_role(env):
 def test_application_role_has_the_dml_the_stores_use_on_every_legacy_table_and_no_destructive_privileges(env):
     with env.admin.connect() as c:
         tables = [r[0] for r in c.execute(text(
-            "SELECT tablename FROM pg_tables WHERE schemaname=current_schema() AND tablename NOT LIKE 'energy\\_%' AND tablename NOT LIKE 'bank\\_fx\\_%'"))]
+            "SELECT tablename FROM pg_tables WHERE schemaname=current_schema() AND tablename NOT LIKE 'energy\\_%' AND tablename NOT LIKE 'bank\\_fx\\_%' "
+            "AND tablename NOT LIKE 'market\\_data\\_observability\\_%'"))]
         assert len(tables) >= 14
         for t in tables:
             for priv, expected in (("SELECT", True), ("INSERT", True), ("UPDATE", True), ("DELETE", False), ("TRUNCATE", False),
@@ -642,3 +647,132 @@ def test_017_alone_regrants_only_its_own_objects_and_leaves_the_rest_of_the_role
         legacy_after = c.execute(text("SELECT table_name, privilege_type FROM information_schema.role_table_grants WHERE grantee=:r AND table_schema=:s "
                                       "AND table_name NOT LIKE 'bank\\_fx\\_%' ORDER BY 1,2"), {"r": env.role, "s": env.schema}).all()
     assert legacy_after == legacy_before and ("bank_fx_snapshots", "UPDATE") not in bank_fx_grants(env)
+
+
+# ------------------------------------------------------------------------------------------------- market data observability (018)
+def observability_privileges(env):
+    """Every table/view privilege and sequence privilege the application role holds on the observability objects."""
+    with env.admin.connect() as c:
+        tables = {(rel, priv): one(c, "SELECT has_table_privilege(:r, :t, :p)", r=env.role, t=f"{env.schema}.{rel}", p=priv)
+                  for rel in OBSERVABILITY + OBSERVABILITY_VIEWS
+                  for priv in ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER")}
+        sequences = {(seq, priv): one(c, "SELECT has_sequence_privilege(:r, :s, :p)", r=env.role, s=f"{env.schema}.{seq}", p=priv)
+                     for seq in OBSERVABILITY_SEQUENCES for priv in ("USAGE", "SELECT", "UPDATE")}
+        columns = one(c, "SELECT COUNT(*) FROM information_schema.column_privileges WHERE grantee=:r AND table_schema=:s "
+                         "AND table_name LIKE 'market\\_data\\_observability\\_%' AND privilege_type <> 'SELECT' AND privilege_type <> 'INSERT'",
+                      r=env.role, s=env.schema)
+    return tables, sequences, columns
+
+
+EXPECTED_OBSERVABILITY = (
+    {(rel, priv): priv in ("SELECT", "INSERT") for rel in OBSERVABILITY
+     for priv in ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER")}
+    | {(rel, priv): priv == "SELECT" for rel in OBSERVABILITY_VIEWS
+       for priv in ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER")},
+    {(seq, priv): priv != "UPDATE" for seq in OBSERVABILITY_SEQUENCES for priv in ("USAGE", "SELECT", "UPDATE")},
+    0,
+)
+
+
+def test_observability_privilege_matrix_on_a_fresh_install(env):  # 015 ran BEFORE 018 here: 018 granted its own new objects
+    assert observability_privileges(env) == EXPECTED_OBSERVABILITY
+
+
+def test_observability_objects_are_owned_by_the_admin_role(env):
+    with env.admin.connect() as c:
+        owners = {r[0]: r[1] for r in c.execute(text(
+            "SELECT c.relname, pg_get_userbyid(c.relowner) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
+            "WHERE n.nspname=:s AND c.relname LIKE 'market\\_data\\_observability\\_%'"), {"s": env.schema})}
+        fns = {r[0]: r[1] for r in c.execute(text(
+            "SELECT p.proname, pg_get_userbyid(p.proowner) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace "
+            "WHERE n.nspname=:s AND p.proname LIKE 'market\\_data\\_observability\\_%'"), {"s": env.schema})}
+    assert set(OBSERVABILITY + OBSERVABILITY_VIEWS + OBSERVABILITY_SEQUENCES) <= set(owners) and fns
+    assert set(owners.values()) == {env.admin_user} and set(fns.values()) == {env.admin_user}
+
+
+def test_the_application_role_can_record_and_read_evidence_through_the_store(env):
+    from datetime import datetime, timezone
+    from app.services import data_observability as obs
+    from app.services.data_freshness import Observation, ObservationId, SourceCheck, SourceCheckState
+    at = datetime(2030, 1, 3, 8, tzinfo=timezone.utc)
+    recorded = SourceCheck(SourceCheckState.SUCCESS, at, Observation(ObservationId.month(2029, 12)))
+    check_id = obs.record_source_check("oil.brent.monthly", "world_bank_pink_sheet", recorded, engine=env.app)
+    attempt = obs.start_ingestion_attempt("oil.brent.monthly", "world_bank_pink_sheet", started_at=at, source_check_id=check_id, engine=env.app)
+    assert obs.finish_ingestion_attempt(attempt, finished_at=at, outcome=obs.IngestionOutcome.SUCCESS, engine=env.app) is True
+    assert obs.finish_ingestion_attempt(attempt, finished_at=at, outcome=obs.IngestionOutcome.SUCCESS, engine=env.app) is False
+    assert obs.fetch_latest_source_check("oil.brent.monthly", "world_bank_pink_sheet", engine=env.app) == recorded
+    assert obs.fetch_ingestion_timestamps("oil.brent.monthly", "world_bank_pink_sheet", engine=env.app) == obs.IngestionTimestamps(at, at)
+
+
+def test_the_application_role_cannot_modify_destroy_or_bypass_observability_evidence(env):
+    test_the_application_role_can_record_and_read_evidence_through_the_store(env)
+    def state():
+        with env.admin.connect() as c:
+            return [one(c, f"SELECT COUNT(*) FROM {t}") for t in OBSERVABILITY]
+    before = state()
+    assert before == [1, 1, 1]
+    for table in OBSERVABILITY:
+        denied(env.app, f"UPDATE {table} SET recorded_at = recorded_at")
+        denied(env.app, f"DELETE FROM {table}")
+        denied(env.app, f"TRUNCATE {table}")
+        denied(env.app, f"TRUNCATE {table} CASCADE")
+        denied(env.app, f"DROP TABLE {table}")
+        denied(env.app, f"DROP TABLE {table} CASCADE")
+        denied(env.app, f"ALTER TABLE {table} ADD COLUMN sneaky INTEGER")
+        denied(env.app, f"ALTER TABLE {table} DISABLE TRIGGER ALL")
+        denied(env.app, f"ALTER TABLE {table} OWNER TO {env.role}")
+        denied(env.app, f"CREATE TRIGGER sneaky BEFORE INSERT ON {table} FOR EACH ROW EXECUTE FUNCTION market_data_observability_reject_change()")
+        with env.app.begin() as c:
+            c.execute(text(f"GRANT ALL ON {table} TO {env.role}"))  # only a warning: no grant option
+    denied(env.app, "CREATE TABLE sneaky_ref (id BIGINT REFERENCES market_data_observability_source_checks (id))")  # REFERENCES (and CREATE)
+    denied(env.app, "DROP VIEW market_data_observability_latest_source_checks")
+    denied(env.app, "CREATE OR REPLACE VIEW market_data_observability_latest_source_checks AS SELECT 1 AS id")
+    denied(env.app, "DROP TRIGGER market_data_observability_source_checks_immutable ON market_data_observability_source_checks")
+    denied(env.app, "DROP FUNCTION market_data_observability_reject_change() CASCADE")
+    denied(env.app, "SET session_replication_role = replica")
+    denied(env.app, "SELECT setval('market_data_observability_source_checks_id_seq', 1)")
+    assert observability_privileges(env) == EXPECTED_OBSERVABILITY
+    with env.admin.connect() as c:
+        assert one(c, "SELECT COUNT(*) FROM pg_trigger t JOIN pg_class r ON r.oid=t.tgrelid WHERE r.relname LIKE 'market\\_data\\_observability\\_%' "
+                      "AND NOT t.tgisinternal AND t.tgenabled='O'") == 6
+        assert one(c, "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=current_schema() AND column_name='sneaky'") == 0
+    assert state() == before
+
+
+def test_rerunning_015_after_018_keeps_observability_append_only(env):
+    """The convergence case: 015's generic legacy branch grants SELECT, INSERT, UPDATE; it must never reach these tables."""
+    before = observability_privileges(env)
+    assert before == EXPECTED_OBSERVABILITY
+    with env.admin.begin() as c:
+        c.execute(text(f"SET LOCAL zm.app_role = '{env.role}'"))
+        c.execute(text((INIT / "015_application_role.sql").read_text()))
+    assert observability_privileges(env) == before
+    denied(env.app, "UPDATE market_data_observability_ingestion_results SET outcome = outcome")
+    with env.admin.begin() as c:  # drift is repaired too: revoke everything, then re-establish SELECT, INSERT only
+        for table in OBSERVABILITY:
+            c.execute(text(f"GRANT UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON {table} TO {env.role}"))
+        c.execute(text(f"GRANT UPDATE (outcome) ON market_data_observability_ingestion_results TO {env.role}"))
+        c.execute(text(f"GRANT UPDATE ON SEQUENCE market_data_observability_source_checks_id_seq TO {env.role}"))
+        c.execute(text(f"SET LOCAL zm.app_role = '{env.role}'"))
+        c.execute(text((INIT / "015_application_role.sql").read_text()))
+    assert observability_privileges(env) == before
+
+
+def test_018_alone_regrants_only_its_own_objects_and_fails_closed_without_a_safe_role(env):
+    grants = lambda c, like: c.execute(text("SELECT table_name, privilege_type FROM information_schema.role_table_grants WHERE grantee=:r "
+                                            f"AND table_schema=:s AND table_name {like} 'market\\_data\\_observability\\_%' ORDER BY 1,2"),
+                                       {"r": env.role, "s": env.schema}).all()
+    with env.admin.connect() as c:
+        others_before = grants(c, "NOT LIKE")
+    with env.admin.begin() as c:
+        c.execute(text(f"GRANT UPDATE, DELETE ON market_data_observability_source_checks TO {env.role}"))
+        c.execute(text(f"SET LOCAL zm.app_role = '{env.role}'"))
+        c.execute(text((INIT / "018_market_data_observability.sql").read_text()))
+    with env.admin.connect() as c:
+        assert grants(c, "NOT LIKE") == others_before
+    assert observability_privileges(env) == EXPECTED_OBSERVABILITY
+    for role, message in ((env.admin_user, "must differ from the admin role"), ("zm_t_missing_" + secrets.token_hex(4), "does not exist")):
+        with pytest.raises(DBAPIError, match=message):
+            with env.admin.begin() as c:
+                c.execute(text(f"SET LOCAL zm.app_role = '{role}'"))
+                c.execute(text((INIT / "018_market_data_observability.sql").read_text()))

@@ -36,7 +36,11 @@ APPROVED_STORAGE = {
     "bank_fx_snapshots": "source BoZ commercial bank rate node revisions, immutable, not derived analytics",
     "bank_fx_rates": "source BoZ commercial bank rates per snapshot, slot and institution, not derived analytics",
     "bank_fx_canonical_snapshots": "read-only selection view over source snapshots (one per observation date), stores nothing",
-    "energy_publication_current_imports": "read-only view mapping publications to current imports, stores nothing",
+    "market_data_observability_source_checks": "append-only evidence of completed source checks, no observations, no freshness",
+    "market_data_observability_ingestion_attempts": "append-only evidence of ingestion attempts, no observations, no freshness",
+    "market_data_observability_ingestion_results": "append-only terminal ingestion outcomes, no observations, no freshness",
+    "market_data_observability_latest_source_checks": "read-only latest-check selection view over source-check evidence, stores nothing",
+    "energy_publication_current_imports":"read-only view mapping publications to current imports, stores nothing",
     "energy_generation_canonical": "read-only selection view over source observations, stores nothing",
 }
 
