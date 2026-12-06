@@ -92,7 +92,10 @@ def _normalize_cell(value: object) -> Decimal | None:
         raise WorldBankOilError("Blank price cell where a value or the missing marker was expected")
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise WorldBankOilError("Unexpected price cell type")
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError as exc:  # an integer cell too large for a float
+        raise WorldBankOilError("Unexpected price precision or magnitude") from exc
     if number != number or number in (float("inf"), float("-inf")):
         raise WorldBankOilError("Price is not finite")
     price = Decimal(f"{number:.15g}")
@@ -128,11 +131,16 @@ def parse_workbook(source: bytes, *, today: date | None = None) -> OilWorkbook:
         raise
     except Exception as exc:  # corrupt/unsupported file; do not leak library internals
         raise WorldBankOilError("Workbook could not be read") from exc
-    sheets = [ws for ws in book.worksheets if ws.title == SHEET_NAME]
-    if len(sheets) != 1:
-        raise WorldBankOilError("Expected exactly one 'Monthly Prices' worksheet")
-    rows = [tuple(row) for row in sheets[0].iter_rows(values_only=True)]
-    book.close()
+    try:
+        sheets = [ws for ws in book.worksheets if ws.title == SHEET_NAME]
+        if len(sheets) != 1:
+            raise WorldBankOilError("Expected exactly one 'Monthly Prices' worksheet")
+        try:  # read-only mode decodes cells lazily, here: a malformed cell value fails now, not at load_workbook
+            rows = [tuple(row) for row in sheets[0].iter_rows(values_only=True)]
+        except Exception as exc:  # undecodable worksheet content; do not leak library internals
+            raise WorldBankOilError("Workbook could not be read") from exc
+    finally:
+        book.close()
 
     cell = lambda r, c: rows[r][c] if r < len(rows) and c < len(rows[r]) else None
     if str(cell(0, 0) or "").strip() != TITLE or not str(cell(1, 0) or "").startswith(SUBTITLE_PREFIX):
@@ -169,7 +177,11 @@ def parse_workbook(source: bytes, *, today: date | None = None) -> OilWorkbook:
         match = _MONTH_KEY.fullmatch(key.strip()) if isinstance(key, str) else None
         if not match:
             raise WorldBankOilError("Unexpected row key in the monthly data")
-        month = date(int(match.group(1)), int(match.group(2)), 1)
+        try:  # "0000M01" or "9999M12" pass the grammar but lie outside the supported calendar
+            month = date(int(match.group(1)), int(match.group(2)), 1)
+            month_end = _month_end(month)
+        except (ValueError, OverflowError) as exc:
+            raise WorldBankOilError("Month outside the supported calendar range") from exc
         if previous is not None and month != date(previous.year + (previous.month == 12), previous.month % 12 + 1, 1):
             raise WorldBankOilError("Months are not consecutive")
         previous = month
@@ -179,9 +191,11 @@ def parse_workbook(source: bytes, *, today: date | None = None) -> OilWorkbook:
             if value is None:
                 missing += 1
             else:
-                observations.append(OilPoint(benchmark=benchmark, period_start=month, period_end=_month_end(month), value=value))
+                observations.append(OilPoint(benchmark=benchmark, period_start=month, period_end=month_end, value=value))
     if first_month is None or previous is None:
         raise WorldBankOilError("No monthly rows found")
+    if not observations:  # a historical benchmark workbook always publishes Brent or WTI; every cell "…" is not this source
+        raise WorldBankOilError("No published Brent or WTI observations")
     # A release cannot be dated before the end of the newest month it publishes, nor (much) after we retrieved it.
     if publication_date < _month_end(previous):
         raise WorldBankOilError("'Updated on' date precedes the end of the newest month")
@@ -191,8 +205,8 @@ def parse_workbook(source: bytes, *, today: date | None = None) -> OilWorkbook:
 
 
 def _check_url(url: str, hosts: frozenset[str]) -> None:
-    parts = urlsplit(url)
-    try:
+    try:  # urlsplit itself rejects malformed bracketed hosts ("https://["); .port rejects a malformed port
+        parts = urlsplit(url)
         port = parts.port
     except ValueError as exc:
         raise WorldBankOilError("Unexpected World Bank URL") from exc
@@ -216,7 +230,10 @@ async def _get_limited(
                 location = response.headers.get("location")
                 if not location:
                     raise WorldBankOilError("Redirect without a location")
-                url = urljoin(url, location)  # protocol-relative and relative forms resolve, then are validated
+                try:  # protocol-relative and relative forms resolve, then are validated
+                    url = urljoin(url, location)
+                except ValueError as exc:  # an unresolvable source-controlled target ("//[")
+                    raise WorldBankOilError("Unexpected World Bank URL") from exc
                 _check_url(url, ALLOWED_HOSTS)
                 continue
             response.raise_for_status()
