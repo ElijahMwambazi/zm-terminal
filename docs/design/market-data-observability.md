@@ -2,7 +2,8 @@
 
 Status: storage foundation only. Migration `db/init/018_market_data_observability.sql`, adapter `apps/api/app/services/data_observability.py`,
 tests `apps/api/tests/test_data_observability.py` (offline) and `test_data_observability_db.py` / `test_application_role_privileges.py`
-(disposable PostgreSQL). First producer: the manual IMF Copper importer (section 20). No other job, and no API or UI, uses it yet.
+(disposable PostgreSQL). Producers: the manual IMF Copper importer (section 20) and the manual Bitstamp BTC/USD daily importer (section 21). No other job,
+and no API or UI, uses it yet.
 
 ## 1. Purpose
 
@@ -288,7 +289,7 @@ source observation, never a stored outcome.
 
 ## 19. Not implemented
 
-- integration of the remaining jobs (only the IMF Copper importer writes to the ledger; section 20)
+- integration of the remaining jobs (only the IMF Copper and Bitstamp BTC/USD daily importers write to the ledger; sections 20-21)
 - provider polling
 - automatic ingestion
 - scheduling
@@ -367,3 +368,83 @@ records non-dry-run operational imports only.
 
 **No freshness yet.** Copper produces persistent freshness **inputs**, but nothing consumes them: there is no Copper
 `FreshnessPolicy`, `evaluate_freshness` is not called, and the API's `COPPER_STALE_AFTER_MONTHS` / `stale` heuristic is unchanged.
+
+## 21. Second producer: Bitstamp BTC/USD daily
+
+`apps/api/app/jobs/backfill_btc.py` (manual, `python -m app.jobs.backfill_btc`) imports completed daily candles. Tests:
+`apps/api/tests/test_btc_observability.py` (offline, including the adapter hardening) and `test_btc_observability_db.py` (all migrations,
+real application-role login). The live ticker (`get_bitstamp_btc_quote`, the `/btc` routes) records nothing.
+
+**Keys.** `OBSERVABILITY_DATASET_KEY = "btc.usd.daily"`, `OBSERVABILITY_SOURCE_KEY = "bitstamp.ohlc"`, constants beside the job, never
+derived from the range, pages, dates or URLs.
+
+**How it differs from Copper.** Copper gets the whole series in one response. BTC pages forward from `--from` with `start` + `limit`,
+never `end`, until the newest completed UTC day implied by `now`. For a given `now` that day is the UTC day before `now`'s UTC day.
+
+**Why a successful fetch ends on that day.** `fetch_daily_candles` loops while the next requested start is at or before the newest
+completed day.
+
+- Candle opens are UTC-midnight aligned and pages may not overlap, so the loop only exits once the last candle is on or after that day.
+- Any candle at or after today's midnight is refused as a current candle.
+- An empty page before that day fails closed.
+- So a successful non-empty return always ends exactly on the newest completed UTC day.
+
+The SUCCESS check therefore records `Observation(ObservationId.day(candles[-1].candle_open_at.date()), published_at=None)`. It is a
+DATE identity, the calendar observation day; the UTC-midnight instant is only the candle's storage timestamp.
+
+`--to` filters locally **after** the check: it narrows what is stored, never what the check says. For example, with
+`--from 2026-01-01 --to 2026-01-02` and `now` = 2026-01-06 06:00 UTC, the job stores 01-01..01-02 and records latest = 2026-01-05.
+Bitstamp exposes no trusted publication time, so `published_at` is NULL; nothing is derived from the candle midnight, retrieval
+time or `now`.
+
+**Source check timing and errors.**
+
+- `checked_at` is read only after the **whole** pagination succeeded and every page validated. A failure on page 3 is one ERROR check,
+  never an earlier SUCCESS.
+- `httpx.HTTPError` on any page → `source.http_error`.
+- `BitstampError` → `source.invalid_response`. This covers pair, envelope, candle, ordering, overlap and incomplete pagination
+  failures, a non-JSON content type, malformed JSON and an out-of-range timestamp.
+- The original exception is re-raised for the CLI.
+- `NO_PUBLICATION` is not used: the adapter cannot tell a confirmed non-publication from an incomplete or invalid response.
+
+**Adapter hardening done with this producer.** Source-controlled failures that used to escape as built-in exceptions now raise
+`BitstampError`, each at its own call:
+
+- decoding the JSON body (`JSONDecodeError`, `UnicodeDecodeError`, deep-nesting `RecursionError`) → `Invalid JSON response`;
+- converting a grammar-valid 12-digit timestamp beyond datetime's range (`ValueError` / `OverflowError` / `OSError`) →
+  `Out-of-range timestamp for …`.
+
+The live route already mapped `ValueError` (a superclass of `BitstampError`) to 502, so its behaviour is unchanged.
+
+**No request, no check.** A reversed range fails before any request. A `--from` after the newest completed day returns `pages=0`
+without a request. In both cases nothing is recorded: no SUCCESS without an observation and no invented NO_PUBLICATION. A successful
+fetch whose `--to` window holds no candle (Bitstamp days are never fabricated) records the SUCCESS check and starts no attempt.
+
+**Write order, failures, transactions.** Same as Copper, section 20:
+
+```
+source check (SUCCESS) -> attempt (linked) -> BTC store transaction -> terminal result
+```
+
+- Every database call runs through `asyncio.to_thread`.
+- A successful save, including a no-op, is `success`.
+- `BtcConflictError` → `store.conflict`. Any other store exception → `store.error`. The original is re-raised, and the store's atomic
+  rollback is unchanged.
+- A failed SUCCESS check or attempt write stops before the store.
+- A failed terminal write fails the job and leaves the attempt open, possibly after the rows committed. A failed terminal or source
+  ERROR write propagates chained to the original failure.
+- Nothing is compensated. A rerun records a new check and attempt and finishes as a successful no-op.
+- The BTC store and the ledger are separate transactions.
+
+**Dry run.** It may make every Bitstamp request, validate and count, but writes no evidence and opens no database connection, for
+valid and invalid sources alike.
+
+**Event clock.** `run_import(..., now=None, clock=None)`:
+
+- `now` keeps its meaning: it defines the newest completed UTC day, drives source validation, and is the stored `retrieved_at`.
+- `clock` supplies `checked_at`, `started_at` and `finished_at`. It is `now` when only `now` is given, otherwise the system UTC clock
+  read at each event.
+
+**CLI.** stdout counts and safe stderr are unchanged; no ids or ledger state are printed. **No freshness yet**: no BTC
+`FreshnessPolicy`, no `evaluate_freshness`, and `BTC_STALE_AFTER_SECONDS` / `is_btc_stale` are unchanged. Bitstamp rights stay
+local/internal and `review_required`.
