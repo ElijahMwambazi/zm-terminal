@@ -322,3 +322,36 @@ def test_the_job_does_not_evaluate_freshness():
     import inspect
     source = inspect.getsource(job)
     assert "evaluate_freshness" not in source and "FreshnessPolicy" not in source
+
+
+# ---------------------------------------------------------------------------- malformed calendar content (year 0000) is a source error
+YEAR_ZERO = make_payload({"0000-M01": "98765.4321", "2026-M01": "12000.5"})
+
+
+def year_zero_client():
+    return client_for(lambda r: httpx.Response(200, json=YEAR_ZERO, headers={"content-type": "application/json"}))
+
+
+def test_year_zero_source_records_exactly_one_invalid_response_check_and_nothing_else(monkeypatch):
+    ledger = Ledger(monkeypatch)
+    with pytest.raises(ImfCopperError):
+        run(job.run_import(date(2026, 1, 1), None, client=year_zero_client(), now=NOW, clock=Clock(T1)))
+    assert ledger.events == [("check", "copper.monthly", "imf.pcps", SourceCheck(SourceCheckState.ERROR, T1), "source.invalid_response")]
+    assert ledger.events[0][3].latest_observation is None
+
+
+def test_year_zero_dry_run_propagates_and_touches_nothing(monkeypatch):
+    for name in ("record_source_check", "start_ingestion_attempt", "finish_ingestion_attempt", "save_copper_months"):
+        monkeypatch.setattr(job, name, lambda *a, _n=name, **k: pytest.fail(f"dry run must not call {_n}"))
+    monkeypatch.setattr(data_observability, "get_engine", lambda: pytest.fail("dry run must not reach PostgreSQL"))
+    with pytest.raises(ImfCopperError):
+        run(job.run_import(date(2026, 1, 1), None, dry_run=True, client=year_zero_client(), now=NOW, clock=Clock()))
+
+
+def test_year_zero_through_the_cli_is_a_safe_error(monkeypatch, capsys):
+    ledger = Ledger(monkeypatch)
+    monkeypatch.setattr(job, "new_client", year_zero_client)
+    assert job.main(["--from", "2026-01"]) == 1
+    err = capsys.readouterr().err
+    assert err == "import failed: Malformed monthly period\n" and "98765" not in err
+    assert [e[4] for e in ledger.events] == ["source.invalid_response"]

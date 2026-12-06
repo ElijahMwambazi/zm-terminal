@@ -92,6 +92,48 @@ def test_malformed_periods_are_rejected(period):
         parse_copper_series(payload)
 
 
+def _observations(payload):
+    return payload["data"]["dataSets"][0]["series"]["0:0:0:0"]["observations"]
+
+
+def test_year_zero_matches_the_grammar_but_is_a_source_error_not_a_value_error():
+    """0000-M01 passes the YYYY-MMM grammar; date(0, 1, 1) raises ValueError, which must never escape the parser."""
+    payload = make_payload({"0000-M01": "98765.4321", "1992-M02": "2208.89"})
+    with pytest.raises(ImfCopperError) as raised:
+        parse_copper_series(payload)
+    assert type(raised.value) is ImfCopperError and str(raised.value) == "Malformed monthly period"
+    assert isinstance(raised.value.__cause__, ValueError)
+    for leak in ("98765", "2208", "0000", "imf.org", "http"):
+        assert leak not in str(raised.value)
+
+
+def _unicode_digit_key(payload):
+    _observations(payload)["²"] = _observations(payload).pop("1")
+
+
+def _overlong_key(payload):  # beyond Python's int() digit limit
+    _observations(payload)["0" * 5000 + "1"] = _observations(payload).pop("1")
+
+
+def _list_dimension_id(payload):
+    payload["data"]["structures"][0]["dimensions"]["series"][0]["id"] = ["COUNTRY"]
+
+
+@pytest.mark.parametrize("mutate", [_unicode_digit_key, _overlong_key, _list_dimension_id])
+def test_other_source_controlled_conversions_raise_the_parser_error_not_value_or_type_errors(mutate):
+    payload = make_payload()
+    mutate(payload)
+    with pytest.raises(ImfCopperError) as raised:
+        parse_copper_series(payload)
+    assert type(raised.value) is ImfCopperError and "2208" not in str(raised.value)
+
+
+def test_ascii_observation_indexes_including_leading_zeros_still_parse():
+    payload = make_payload()
+    _observations(payload)["0001"] = _observations(payload).pop("1")
+    assert [m.period_start.month for m in parse_copper_series(payload)] == [1, 2, 3]
+
+
 @pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity", "+Infinity", "1e5", "--5", "-", "-.5", "1,000", "", " 12", "abc", "12.", ".5", None, 12.5, 12, True])
 def test_malformed_or_nonfinite_values_are_rejected(value):
     payload = make_payload({"1992-M01": "100"})

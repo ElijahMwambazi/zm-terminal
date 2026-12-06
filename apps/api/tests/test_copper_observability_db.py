@@ -16,7 +16,7 @@ from app.services.copper_store import CopperConflictError
 from app.services.data_freshness import Observation, ObservationId, SourceCheck, SourceCheckState
 from app.services.data_observability import IngestionTimestamps, fetch_ingestion_timestamps, fetch_latest_source_check
 from test_application_role_privileges import make_env, one
-from test_copper import NOW, SERIES, client_for, serve
+from test_copper import NOW, SERIES, client_for, make_payload, serve
 
 UTC = timezone.utc
 PAIR = ("copper.monthly", "imf.pcps")
@@ -141,3 +141,50 @@ def test_dry_run_leaves_the_ledger_and_copper_untouched(env):
     assert result["selected"] == 4
     assert ledger(env) == ([], [], [])
     assert fetch_latest_source_check(*PAIR, engine=env.app) == SourceCheck(SourceCheckState.NEVER_CHECKED)
+
+
+# ---------------------------------------------------------------------------- malformed calendar content (year 0000) is a source error
+YEAR_ZERO = make_payload({"0000-M01": "98765.4321", "2026-M01": "12000.5"})
+
+
+def year_zero_client():
+    return client_for(lambda r: httpx.Response(200, json=YEAR_ZERO, headers={"content-type": "application/json"}))
+
+
+def copper_rows(env):
+    with env.admin.connect() as c:
+        return one(c, "SELECT COUNT(*) FROM global_copper_prices")
+
+
+def test_year_zero_source_writes_one_invalid_response_check_and_nothing_else(env):
+    with pytest.raises(job.ImfCopperError):
+        run(job.run_import(date(2026, 1, 1), None, client=year_zero_client(), engine=env.app, now=NOW, clock=clock(at(0, 1))))
+    checks, attempts, results = ledger(env)
+    assert [(c.dataset_key, c.source_key, c.checked_at, c.state, c.observation_kind, c.observation_year, c.observation_subperiod,
+             c.observation_published_at, c.error_code) for c in checks] == [
+        (*PAIR, at(0, 1), "error", None, None, None, None, "source.invalid_response")]
+    assert attempts == [] and results == [] and copper_rows(env) == 0
+    with env.admin.connect() as c:
+        assert "98765" not in str(c.execute(text("SELECT * FROM market_data_observability_source_checks")).all())
+
+
+def test_year_zero_dry_run_writes_nothing(env):
+    with pytest.raises(job.ImfCopperError):
+        run(job.run_import(date(2026, 1, 1), None, dry_run=True, client=year_zero_client(), engine=env.app, now=NOW))
+    assert ledger(env) == ([], [], []) and copper_rows(env) == 0
+
+
+def test_a_malformed_check_after_a_success_becomes_the_latest_evidence(env):
+    run(job.run_import(date(2026, 1, 1), None, client=client_for(serve(SERIES)[0]), engine=env.app, now=NOW,
+                       clock=clock(at(0, 1), at(0, 2), at(0, 3))))
+    assert fetch_latest_source_check(*PAIR, engine=env.app) == SourceCheck(SourceCheckState.SUCCESS, at(0, 1), MAY)
+    with pytest.raises(job.ImfCopperError):
+        run(job.run_import(date(2026, 1, 1), None, client=year_zero_client(), engine=env.app, now=NOW, clock=clock(at(5, 1))))
+    assert fetch_latest_source_check(*PAIR, engine=env.app) == SourceCheck(SourceCheckState.ERROR, at(5, 1))
+    checks, attempts, results = ledger(env)
+    assert [(c.checked_at, c.state, c.observation_subperiod, c.error_code) for c in checks] == [
+        (at(0, 1), "success", 5, None), (at(5, 1), "error", None, "source.invalid_response")]  # the success stays as history
+    assert len(attempts) == 1 and attempts[0].source_check_id == checks[0].id  # no attempt for the malformed check
+    assert [(r.outcome, r.finished_at) for r in results] == [("success", at(0, 3))]
+    assert fetch_ingestion_timestamps(*PAIR, engine=env.app) == IngestionTimestamps(at(0, 2), at(0, 3))
+    assert copper_rows(env) == 4
