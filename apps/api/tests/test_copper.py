@@ -6,6 +6,7 @@ import json
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -548,10 +549,26 @@ def engine():
     url = require_test_database_url()
     init = Path(__file__).parents[3] / "db/init"
     eng = create_engine(url)
+    # A non-dry-run import also writes the observability ledger (migration 018, the first producer), so it is installed beside the
+    # Copper table with a throwaway application role (018 fails closed without one). The insert-only ledger is reset by DROP.
+    from test_application_role_privileges import drop_role
+    role = "zm_t_cu_" + uuid4().hex[:8]
+
+    def drop_ledger(c):
+        c.execute(text("DROP VIEW IF EXISTS market_data_observability_latest_source_checks"))
+        c.execute(text("DROP TABLE IF EXISTS market_data_observability_ingestion_results, market_data_observability_ingestion_attempts, "
+                       "market_data_observability_source_checks CASCADE"))
     with eng.begin() as c:
         c.execute(text("DROP TABLE IF EXISTS global_copper_prices"))
+        drop_ledger(c)
         c.execute(text((init / "011_global_copper_prices.sql").read_text()))
+        c.execute(text(f"CREATE ROLE {role} LOGIN"))
+        c.execute(text(f"SET LOCAL zm.app_role = '{role}'"))
+        c.execute(text((init / "018_market_data_observability.sql").read_text()))
     yield eng
+    with eng.begin() as c:
+        drop_ledger(c)
+    drop_role(eng, role)
     eng.dispose()
 
 
