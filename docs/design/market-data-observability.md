@@ -2,8 +2,8 @@
 
 Status: storage foundation only. Migration `db/init/018_market_data_observability.sql`, adapter `apps/api/app/services/data_observability.py`,
 tests `apps/api/tests/test_data_observability.py` (offline) and `test_data_observability_db.py` / `test_application_role_privileges.py`
-(disposable PostgreSQL). Producers: the manual IMF Copper importer (section 20) and the manual Bitstamp BTC/USD daily importer (section 21). No other job,
-and no API or UI, uses it yet.
+(disposable PostgreSQL). Producers: the manual IMF Copper importer (section 20), the manual Bitstamp BTC/USD daily importer (section 21) and the manual
+World Bank Oil Brent/WTI monthly importer (section 22). No other job, and no API or UI, uses it yet.
 
 ## 1. Purpose
 
@@ -289,7 +289,8 @@ source observation, never a stored outcome.
 
 ## 19. Not implemented
 
-- integration of the remaining jobs (only the IMF Copper and Bitstamp BTC/USD daily importers write to the ledger; sections 20-21)
+- integration of the remaining jobs (only the IMF Copper, Bitstamp BTC/USD daily and World Bank Oil importers write to the ledger;
+  sections 20-22)
 - provider polling
 - automatic ingestion
 - scheduling
@@ -448,3 +449,110 @@ valid and invalid sources alike.
 **CLI.** stdout counts and safe stderr are unchanged; no ids or ledger state are printed. **No freshness yet**: no BTC
 `FreshnessPolicy`, no `evaluate_freshness`, and `BTC_STALE_AFTER_SECONDS` / `is_btc_stale` are unchanged. Bitstamp rights stay
 local/internal and `review_required`.
+
+## 22. Third producer: World Bank Oil benchmarks
+
+`apps/api/app/jobs/backfill_oil.py` (manual, `python -m app.jobs.backfill_oil`) imports Brent and WTI monthly averages from the
+World Bank Pink Sheet workbook. Tests: `apps/api/tests/test_oil_observability.py` (offline, including the parser hardening) and
+`test_oil_observability_db.py` (all migrations, real application-role login).
+
+**Keys.** `OBSERVABILITY_DATASET_KEY = "oil.benchmarks.monthly"`, `OBSERVABILITY_SOURCE_KEY = "worldbank.pink_sheet"`, constants beside
+the job, never derived from the range, a benchmark, the workbook URL or its release.
+
+**A third source shape.** Copper is one series with one latest month, and BTC pages to the newest completed day. Oil is one publication
+(a workbook) carrying several benchmark series. The importer makes one source check, parses one workbook and stores the selection in one
+atomic Oil transaction, so the pair describes the **combined** Brent/WTI import:
+
+- one source check per run, never one per benchmark;
+- at most one ingestion attempt, never two attempts invented for one store transaction.
+
+Per-benchmark dataset health is later work built on coverage or series-specific state.
+
+**Source latest is not benchmark coverage.** The SUCCESS check records the newest month in which Brent **or** WTI actually publishes a
+value: `max(p.period_start for p in book.observations)`, as `ObservationId.month(...)`.
+
+- `book.last_month` is the newest workbook **row**. A row in which both benchmarks hold the "…" marker is not an observation, so
+  with 2026M10 Brent "…" / WTI "…" and 2026M09 published, the check records MONTH 2026-09, not 2026-10.
+- One benchmark missing in the newest row (Brent published and WTI "…", or the reverse) still records that month as SUCCESS. The
+  missing cell remains coverage information; it never turns the source check into ERROR.
+- `--from`/`--to` narrow only what is stored. With `--from 2026-01 --to 2026-03` against a workbook publishing through 2026-10,
+  the job stores 2026-01..2026-03 and records MONTH 2026-10.
+- A workbook in which neither tracked benchmark publishes anything is refused by `parse_workbook` (`WorldBankOilError`, so
+  `source.invalid_response`). For a historical benchmark workbook that is a contract failure, not a `NO_PUBLICATION`, and a SUCCESS
+  is never recorded without an observation.
+
+**Publication date versus `published_at`.** The workbook's trusted "Updated on November 03, 2026" is a **date**, with no time and no
+time zone. It stays exactly where it was: `publication_date` provenance in Oil storage. It is **not** promoted to the observability
+`published_at`, which the freshness contract defines as a timezone-aware instant. Inventing UTC or Lusaka midnight would claim a
+precision the source does not give, so `published_at` is NULL. This is a deliberate, precision-preserving choice.
+
+**When SUCCESS is recorded.** Only after all of these succeeded, with `checked_at` read after the complete strict parse:
+
+1. the discovery page request;
+2. workbook-link discovery and URL validation;
+3. the workbook download, including any validated redirect;
+4. the download safety checks (media type, size cap, ZIP magic);
+5. the complete strict parse (layout, publication date, month keys, cells);
+6. establishing at least one published tracked observation.
+
+A successful page or XLSX response alone is never SUCCESS.
+
+**Errors.** `NO_PUBLICATION` is not used. Each case below re-raises the original for the CLI.
+
+- `httpx.HTTPError` during discovery, a redirect or the download → `source.http_error`. httpx itself rejects a malformed redirect
+  `Location` as a protocol error, so that case lands here too.
+- `WorldBankOilError` → `source.invalid_response`. This covers URL, discovery, redirect, media, size, magic, decode, layout,
+  publication-date, month-key and value failures, and the all-missing workbook.
+- Neither starts an attempt or touches Oil storage.
+
+**Parser hardening done with this producer.** Demonstrated source-controlled escapes now raise `WorldBankOilError` at their own call.
+The parser is not wrapped in a broad `except`.
+
+- A grammar-valid month key outside the calendar (`0000M01`; `9999M12`, whose period end falls in year 10000): `ValueError` →
+  "Month outside the supported calendar range".
+- An integer cell too large for a float (openpyxl reads a long digit string as a Python `int`): `OverflowError` → "Unexpected price
+  precision or magnitude".
+- A workbook with no published Brent or WTI cell, previously accepted with zero observations → "No published Brent or WTI
+  observations".
+
+Malformed publication dates and other cell types were already `WorldBankOilError`, and corrupt XLSX still reads as "Workbook could
+not be read" without library internals.
+
+**Range errors.**
+
+- A reversed explicit range fails before any request, with no check.
+- A range found invalid only after the parse (start after the newest workbook month, or outside the workbook) keeps the SUCCESS
+  check, raises `BackfillError` and starts no attempt. A caller error is not a source error.
+- A valid range holding only "…" cells records the SUCCESS check, with no attempt and no store. Counts are unchanged.
+
+**Write order, failures, transactions.** As in sections 20-21:
+
+```
+source check (SUCCESS) -> attempt (linked) -> Oil store transaction -> terminal result
+```
+
+- Every database call runs through `asyncio.to_thread`.
+- Success, including a no-op rerun, is `success`.
+- `OilConflictError` → `store.conflict`; any other store exception → `store.error`. The original is re-raised, and the store's atomic
+  rollback is unchanged. No price reaches the ledger.
+- A failed SUCCESS check or attempt write stops before the store.
+- A failed terminal write fails the job and leaves the attempt open, possibly after the rows committed. A failed terminal or source
+  ERROR write propagates chained to the original failure.
+- Nothing is compensated. A rerun records a new check and attempt and finishes as a successful no-op.
+- The four records are separate transactions.
+
+**Dry run.** It still discovers, downloads, validates, parses fully, validates the range and counts. It writes no evidence, reads no
+ledger and opens no database connection, for valid and invalid sources alike.
+
+**Event clock.** `run_import(..., now=None, clock=None)`:
+
+- `now` keeps its meaning: the stored `retrieved_at`, and its date is the parser's `today` bound for "Updated on".
+- `clock` supplies `checked_at`, `started_at` and `finished_at`. It is `now` when only `now` is given, otherwise the aware system UTC
+  clock read at each event.
+
+**CLI.** stdout fields (`months_requested`, `selected`, `not_published`, `inserted`, `already_present`) and safe stderr are
+unchanged; no ids or ledger state are printed.
+
+**No freshness yet.** No Oil `FreshnessPolicy` and no `evaluate_freshness`. `OIL_STALE_AFTER_MONTHS` and the Oil API's `stale`
+are unchanged, and derived `OIL ZM` is untouched; derived propagation is a later slice. World Bank rights are unchanged: public
+redistribution or commercial deployment remains subject to the existing review.
