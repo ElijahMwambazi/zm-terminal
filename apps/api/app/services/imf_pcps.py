@@ -39,6 +39,7 @@ EXPECTED_DIMENSIONS = {"COUNTRY": "G001", "INDICATOR": "PCOPP", "DATA_TRANSFORMA
 RAW_DERIVATION = "R"  # "Raw data (no derivation)"; any other code (estimate, projection, staff calculation) is refused
 _PERIOD = re.compile(r"([0-9]{4})-M(0[1-9]|1[0-2])")
 _DECIMAL = re.compile(r"-?[0-9]+(?:\.[0-9]+)?")
+_OBSERVATION_INDEX = re.compile(r"[0-9]{1,9}")  # ASCII digits only and bounded: str.isdigit() accepts e.g. "²", which int() refuses
 
 
 class ImfCopperError(ValueError):
@@ -138,7 +139,7 @@ def parse_copper_series(payload: object) -> list[CopperMonth]:
     for dim in series_dims:
         dim = _dict(dim, "series dimension")
         dim_id, values = dim.get("id"), _list(dim.get("values"), "dimension values")
-        if dim_id not in EXPECTED_DIMENSIONS or dim_id in seen:
+        if not isinstance(dim_id, str) or dim_id not in EXPECTED_DIMENSIONS or dim_id in seen:  # a non-string id is not hashable
             raise ImfCopperError("Unexpected series dimension")
         seen.add(dim_id)
         if len(values) != 1 or _dict(values[0], "dimension value").get("id") != EXPECTED_DIMENSIONS[dim_id]:
@@ -172,7 +173,7 @@ def parse_copper_series(payload: object) -> list[CopperMonth]:
 
     months: dict[date, Decimal] = {}
     for key, row in observations.items():
-        if not isinstance(key, str) or not key.isdigit() or int(key) >= len(periods):
+        if not isinstance(key, str) or not _OBSERVATION_INDEX.fullmatch(key) or int(key) >= len(periods):
             raise ImfCopperError("Observation index is outside the time periods")
         period = periods[int(key)]
         match = _PERIOD.fullmatch(period) if isinstance(period, str) else None
@@ -189,7 +190,10 @@ def parse_copper_series(payload: object) -> list[CopperMonth]:
         valid = isinstance(index, int) and not isinstance(index, bool) and 0 <= index < len(derivation_values)
         if not valid or derivation_values[index] != RAW_DERIVATION:
             raise ImfCopperError("Observation is not explicitly raw data (DERIVATION_TYPE R)")
-        month = date(int(match.group(1)), int(match.group(2)), 1)
+        try:  # the grammar admits year 0000, which is not a calendar year
+            month = date(int(match.group(1)), int(match.group(2)), 1)
+        except ValueError as exc:
+            raise ImfCopperError("Malformed monthly period") from exc
         if month in months:
             raise ImfCopperError("Duplicate month in the series")
         months[month] = value

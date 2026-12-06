@@ -2,7 +2,7 @@
 
 Status: storage foundation only. Migration `db/init/018_market_data_observability.sql`, adapter `apps/api/app/services/data_observability.py`,
 tests `apps/api/tests/test_data_observability.py` (offline) and `test_data_observability_db.py` / `test_application_role_privileges.py`
-(disposable PostgreSQL). No dataset, job, API or UI uses it yet.
+(disposable PostgreSQL). First producer: the manual IMF Copper importer (section 20). No other job, and no API or UI, uses it yet.
 
 ## 1. Purpose
 
@@ -288,7 +288,7 @@ source observation, never a stored outcome.
 
 ## 19. Not implemented
 
-- existing job integration (no importer or backfill writes to the ledger)
+- integration of the remaining jobs (only the IMF Copper importer writes to the ledger; section 20)
 - provider polling
 - automatic ingestion
 - scheduling
@@ -299,3 +299,71 @@ source observation, never a stored outcome.
 - open-attempt timeout policy
 - retention/pruning
 - dataset/source key registry and per-dataset freshness policies
+
+## 20. First producer: IMF Copper
+
+`apps/api/app/jobs/backfill_copper.py` (manual, `python -m app.jobs.backfill_copper`) is the first job that writes the ledger. Tests:
+`apps/api/tests/test_copper_observability.py` (offline) and `test_copper_observability_db.py` (all migrations, real application-role login).
+
+**Keys.** `OBSERVABILITY_DATASET_KEY = "copper.monthly"`, `OBSERVABILITY_SOURCE_KEY = "imf.pcps"`, constants beside the job. They are part
+of the persistence identity and never depend on the requested range. There is no registry yet.
+
+**Why Copper can state the source's latest observation.** The job makes one request for the complete IMF PCPS series
+`G001.PCOPP.USD.M` and parses all of it strictly. After parsing it knows the newest month the source publishes, so a SUCCESS check
+records `Observation(ObservationId.month(Y, M), published_at=None)` for the series' last month. That is the source's latest month,
+**not** the requested start, end or newest selected month: a request for 2026-01..2026-02 against a series ending 2026-05 records
+2026-05. `published_at` is NULL because the adapter exposes no trusted publication time. Nothing is derived from retrieval time,
+headers, insertion time or the period. (Bank FX is not a producer: its importer checks one requested date and cannot establish the
+source's overall latest observation.)
+
+**Source check.** `checked_at` is read from the event clock only after the response passed strict parsing, so an HTTP 200 alone is
+never a SUCCESS. Failures record an ERROR check, then re-raise the original exception for the CLI:
+
+| failure | error code |
+|---|---|
+| `httpx.HTTPError` (transport or status) | `source.http_error` |
+| `ImfCopperError` (redirect, content type, size, JSON, series contract) | `source.invalid_response` |
+
+A reversed explicit range (`--from` after `--to`) is rejected before the request: no check happened, so nothing is recorded. A range
+error found only after parsing (start before the first month, end after the latest, omitted end with start after the latest) is a
+user/range error, not a source error. The SUCCESS check stays, and no attempt is started. A valid range containing no published month
+records the SUCCESS check and starts no attempt, because no persistence begins.
+
+**Write order.** Each step is its own transaction, run off the event loop with `asyncio.to_thread`:
+
+```
+source check (SUCCESS) -> ingestion attempt (linked to that check id) -> Copper store transaction -> terminal result
+```
+
+- The attempt is recorded **before** `save_copper_months` starts, under the same pair. The composite foreign key enforces the link.
+- A successful save, including a no-op where every month is already present, finishes the attempt `success`.
+- `CopperConflictError` finishes it `error` / `store.conflict`. Any other store exception finishes it `error` / `store.error`. The
+  original exception is then re-raised. The Copper store's own all-or-nothing rollback is unchanged.
+
+**Ledger failures fail closed.**
+
+- If the SUCCESS check or the attempt cannot be recorded, the Copper store is never called.
+- If the save succeeded but the terminal result cannot be recorded, the job fails and does not report success. The Copper rows may
+  already be committed, and the attempt stays **open**.
+- If recording a terminal or source ERROR fails, the ledger exception propagates, chained to the original failure.
+- Nothing is cleaned up or deleted. An open attempt is truthful evidence that no terminal result was recorded.
+- A rerun records a new check and a new attempt, finds the rows already present, and finishes `success`.
+
+**Separate transactions.** The Copper store and the ledger are deliberately **not** one transaction. The ordering above and the
+append-only open-attempt state are the recovery evidence when a process stops between steps.
+
+**Dry run.** `--dry-run` may fetch and validate the IMF series but writes **no** evidence and opens no database connection. The ledger
+records non-dry-run operational imports only.
+
+**Event clock.** `run_import(..., now=None, clock=None)`:
+
+- `now` stays the Copper `retrieved_at` provenance, as before.
+- `clock` supplies `checked_at`, `started_at` and `finished_at`, each read when its event happens.
+- When only `now` is supplied, the clock returns that fixed instant, for deterministic legacy calls. Otherwise it is the system UTC
+  clock.
+- The ledger service itself still reads no clock.
+
+**CLI.** Output is unchanged: counts only, no check or attempt ids.
+
+**No freshness yet.** Copper produces persistent freshness **inputs**, but nothing consumes them: there is no Copper
+`FreshnessPolicy`, `evaluate_freshness` is not called, and the API's `COPPER_STALE_AFTER_MONTHS` / `stale` heuristic is unchanged.
