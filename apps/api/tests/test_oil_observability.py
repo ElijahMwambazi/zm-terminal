@@ -102,19 +102,53 @@ def check(state, at, observation=None, code=None):
     return ("check", *PAIR, SourceCheck(state, at, observation), code)
 
 
-def huge_integer_cell_workbook() -> bytes:
-    """A real XLSX whose Brent 2026M10 cell is a 400-digit integer: openpyxl reads such a cell as a Python int (it cannot write one)."""
-    marker = 424242
-    source = io.BytesIO(workbook(make_rows(**{"2026M10": (marker, 97.7)})))
+MARKER_CELL = b'<c r="C17" t="n"><v>424242</v></c>'  # the Brent 2026M10 cell as openpyxl writes it (a numeric cell)
+
+
+def cell_xml_workbook(cell: bytes) -> bytes:
+    """A real XLSX whose Brent 2026M10 cell element is replaced verbatim in the worksheet XML: the source-controlled bytes openpyxl
+    decodes lazily while rows are iterated (it cannot write such cells itself)."""
+    source = io.BytesIO(workbook(make_rows(**{"2026M10": (424242, 97.7)})))
     out = io.BytesIO()
     with zipfile.ZipFile(source) as src, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as dst:
         for info in src.infolist():
             data = src.read(info.filename)
             if info.filename.startswith("xl/worksheets/"):
-                assert data.count(f"<v>{marker}</v>".encode()) == 1
-                data = data.replace(f"<v>{marker}</v>".encode(), b"<v>" + b"9" * 400 + b"</v>")
+                assert data.count(MARKER_CELL) == 1
+                data = data.replace(MARKER_CELL, cell)
             dst.writestr(info, data)
     return out.getvalue()
+
+
+def huge_integer_cell_workbook() -> bytes:
+    """A 400-digit integer: openpyxl decodes it to a Python int that is too large for a float."""
+    return cell_xml_workbook(b'<c r="C17" t="n"><v>' + b"9" * 400 + b"</v></c>")
+
+
+# Cells that openpyxl fails to decode lazily, during row iteration (load_workbook itself succeeds). Before the fix each escaped
+# parse_workbook as the raw library exception named here.
+LAZY = {
+    "not-a-number": b'<c r="C17" t="n"><v>not-a-number</v></c>',      # ValueError
+    "5001-digits": b'<c r="C17" t="n"><v>' + b"9" * 5001 + b"</v></c>",  # ValueError: int string conversion limit
+    "nan-text": b'<c r="C17" t="n"><v>nan</v></c>',                    # ValueError
+    "shared-string-index": b'<c r="C17" t="s"><v>999</v></c>',          # IndexError
+    "date-garbage": b'<c r="C17" t="d"><v>garbage</v></c>',             # ValueError
+    "bad-cell-reference": b'<c r="ZZZZZZZZ17" t="n"><v>1</v></c>',      # ValueError
+    "broken-xml": b'<c r="C17" t="n"><v>1</c>',                         # xml.etree.ElementTree.ParseError
+}
+LAZY_PRODUCER = ("not-a-number", "5001-digits")
+MALFORMED_LOCATIONS = ("https://[", "//[")
+
+
+def redirecting_to(location, host="thedocs.worldbank.org"):
+    """`host` answers every request with a redirect to `location`; the other host serves the normal fixture."""
+    def handler(request):
+        if request.url.host == host:
+            return httpx.Response(302, headers={"location": location})
+        if request.url.host == "www.worldbank.org":
+            return httpx.Response(200, content=PAGE_HTML.encode(), headers={"content-type": "text/html"})
+        return httpx.Response(200, content=workbook(), headers={"content-type": XLSX_TYPE})
+    return mock_client(handler)
 
 
 # ------------------------------------------------------------------- parser hardening (source-controlled -> WorldBankOilError)
@@ -157,6 +191,48 @@ def test_malformed_but_pattern_matching_publication_dates_stay_world_bank_errors
 def test_other_unusable_cells_stay_world_bank_errors(value):
     with pytest.raises(WorldBankOilError):
         parse_workbook(workbook(make_rows(**{"2026M10": (value, 97.7)})))
+
+
+@pytest.mark.parametrize("name", list(LAZY))
+def test_lazily_decoded_malformed_cells_are_world_bank_errors(name):
+    with pytest.raises(WorldBankOilError, match="^Workbook could not be read$") as raised:
+        parse_workbook(cell_xml_workbook(LAZY[name]))
+    assert type(raised.value) is WorldBankOilError and raised.value.__cause__ is not None  # the library error is kept as the cause
+
+
+def test_the_workbook_is_closed_when_lazy_decoding_fails_and_when_it_succeeds(monkeypatch):
+    import openpyxl
+    real, closed = openpyxl.load_workbook, []
+
+    def tracking(*a, **k):
+        book = real(*a, **k)
+        original = book.close
+        book.close = lambda: (closed.append(True), original())[1]
+        return book
+    monkeypatch.setattr(openpyxl, "load_workbook", tracking)  # parse_workbook imports it lazily, at call time
+    with pytest.raises(WorldBankOilError):
+        parse_workbook(cell_xml_workbook(LAZY["not-a-number"]))
+    assert closed == [True]
+    parse_workbook(workbook())
+    assert closed == [True, True]
+
+
+@pytest.mark.parametrize("location", MALFORMED_LOCATIONS)
+@pytest.mark.parametrize("host", ["thedocs.worldbank.org", "www.worldbank.org"], ids=["download", "discovery"])
+def test_unresolvable_redirect_targets_are_world_bank_errors(location, host):
+    async def go():
+        async with redirecting_to(location, host) as c:
+            url = await worldbank_oil.discover_workbook_url(c)
+            return await worldbank_oil.download_workbook(c, url)
+    with pytest.raises(WorldBankOilError, match="^Unexpected World Bank URL$") as raised:
+        run(go())
+    assert type(raised.value) is WorldBankOilError and "[" not in str(raised.value)
+
+
+@pytest.mark.parametrize("url", ["https://[", "//[", "https://[zz]/x", "https://thedocs.worldbank.org:abc/x"])
+def test_check_url_never_lets_a_url_parsing_error_escape(url):
+    with pytest.raises(WorldBankOilError, match="^Unexpected World Bank URL$"):
+        worldbank_oil._check_url(url, worldbank_oil.ALLOWED_HOSTS)
 
 
 def test_corrupt_workbooks_do_not_leak_library_internals():
@@ -238,12 +314,23 @@ def connect_error(request):
     raise httpx.ConnectError("refused", request=request)
 
 
+def timeout(request):
+    raise httpx.ReadTimeout("slow", request=request)
+
+
 @pytest.mark.parametrize("http", [
     lambda: responding(page=lambda r: httpx.Response(503, text="upstream body")),
     lambda: responding(book=lambda r: httpx.Response(503, text="upstream body")),
     lambda: responding(page=connect_error),
     lambda: responding(book=connect_error),
-], ids=["discovery-503", "workbook-503", "discovery-transport", "workbook-transport"])
+    lambda: responding(book=lambda r: httpx.Response(500)),
+    lambda: responding(book=lambda r: httpx.Response(404)),
+    lambda: responding(book=timeout),
+    # httpx itself refuses some malformed Location headers while reading the response, before the adapter sees them: a protocol
+    # error from the HTTP client, so source.http_error (targets that reach the adapter's resolution are source.invalid_response).
+    lambda: responding(book=lambda r: httpx.Response(302, headers={"location": "https://[zz]/x"})),
+], ids=["discovery-503", "workbook-503", "discovery-transport", "workbook-transport", "workbook-500", "workbook-404",
+        "workbook-timeout", "httpx-rejected-location"])
 def test_http_failures_are_one_http_error_check_without_attempt_or_store(monkeypatch, http):
     ledger = Ledger(monkeypatch)
     with pytest.raises(httpx.HTTPError):
@@ -266,8 +353,14 @@ def huge_body(request):
     (lambda: client(book=workbook([row("0000M01")], updated="Updated on January 31, 2000")), False),
     (lambda: client(book=workbook([row(k, "…", "…") for k in ("2026M09", "2026M10")])), False),
     (lambda: client(book=huge_integer_cell_workbook()), False),
+    (lambda: client(book=cell_xml_workbook(LAZY["not-a-number"])), False),
+    (lambda: client(book=cell_xml_workbook(LAZY["5001-digits"])), False),
+    (lambda: redirecting_to("https://["), False),
+    (lambda: redirecting_to("//["), False),
+    (lambda: redirecting_to("//[", host="www.worldbank.org"), False),
 ], ids=["no-link", "unsafe-redirect", "wrong-media", "oversized", "malformed-xlsx", "not-xlsx", "layout", "month-key",
-        "all-missing", "huge-number"])
+        "all-missing", "huge-number", "lazy-not-a-number", "lazy-5001-digits", "redirect-https-bracket",
+        "redirect-relative-bracket", "discovery-redirect-relative-bracket"])
 def test_invalid_sources_are_one_invalid_response_check_without_attempt_or_store(monkeypatch, http, small_cap):
     if small_cap:
         monkeypatch.setattr(worldbank_oil, "MAX_XLSX_BYTES", 16)
@@ -381,6 +474,20 @@ def test_a_dry_run_never_touches_postgresql_for_valid_or_invalid_sources(monkeyp
         importing(http=responding(page=lambda r: httpx.Response(503)), dry_run=True)
     with pytest.raises(job.BackfillError):
         importing(date(2026, 12, 1), None, dry_run=True)
+
+
+@pytest.mark.parametrize("http", [
+    lambda: client(book=cell_xml_workbook(LAZY["not-a-number"])),
+    lambda: client(book=cell_xml_workbook(LAZY["5001-digits"])),
+    lambda: redirecting_to("https://["),
+    lambda: redirecting_to("//["),
+], ids=["lazy-not-a-number", "lazy-5001-digits", "redirect-https-bracket", "redirect-relative-bracket"])
+def test_a_dry_run_of_a_malformed_source_raises_without_any_database_access(monkeypatch, http):
+    forbid_database(monkeypatch)
+    for name in ("fetch_latest_source_check", "fetch_ingestion_timestamps"):  # nor any ledger read
+        monkeypatch.setattr(data_observability, name, lambda *a, _n=name, **k: pytest.fail(f"dry run must not call {_n}"))
+    with pytest.raises(WorldBankOilError):
+        importing(http=http(), dry_run=True)
 
 
 # ------------------------------------------------------------------------------------------------------------- event clock

@@ -131,11 +131,16 @@ def parse_workbook(source: bytes, *, today: date | None = None) -> OilWorkbook:
         raise
     except Exception as exc:  # corrupt/unsupported file; do not leak library internals
         raise WorldBankOilError("Workbook could not be read") from exc
-    sheets = [ws for ws in book.worksheets if ws.title == SHEET_NAME]
-    if len(sheets) != 1:
-        raise WorldBankOilError("Expected exactly one 'Monthly Prices' worksheet")
-    rows = [tuple(row) for row in sheets[0].iter_rows(values_only=True)]
-    book.close()
+    try:
+        sheets = [ws for ws in book.worksheets if ws.title == SHEET_NAME]
+        if len(sheets) != 1:
+            raise WorldBankOilError("Expected exactly one 'Monthly Prices' worksheet")
+        try:  # read-only mode decodes cells lazily, here: a malformed cell value fails now, not at load_workbook
+            rows = [tuple(row) for row in sheets[0].iter_rows(values_only=True)]
+        except Exception as exc:  # undecodable worksheet content; do not leak library internals
+            raise WorldBankOilError("Workbook could not be read") from exc
+    finally:
+        book.close()
 
     cell = lambda r, c: rows[r][c] if r < len(rows) and c < len(rows[r]) else None
     if str(cell(0, 0) or "").strip() != TITLE or not str(cell(1, 0) or "").startswith(SUBTITLE_PREFIX):
@@ -200,8 +205,8 @@ def parse_workbook(source: bytes, *, today: date | None = None) -> OilWorkbook:
 
 
 def _check_url(url: str, hosts: frozenset[str]) -> None:
-    parts = urlsplit(url)
-    try:
+    try:  # urlsplit itself rejects malformed bracketed hosts ("https://["); .port rejects a malformed port
+        parts = urlsplit(url)
         port = parts.port
     except ValueError as exc:
         raise WorldBankOilError("Unexpected World Bank URL") from exc
@@ -225,7 +230,10 @@ async def _get_limited(
                 location = response.headers.get("location")
                 if not location:
                     raise WorldBankOilError("Redirect without a location")
-                url = urljoin(url, location)  # protocol-relative and relative forms resolve, then are validated
+                try:  # protocol-relative and relative forms resolve, then are validated
+                    url = urljoin(url, location)
+                except ValueError as exc:  # an unresolvable source-controlled target ("//[")
+                    raise WorldBankOilError("Unexpected World Bank URL") from exc
                 _check_url(url, ALLOWED_HOSTS)
                 continue
             response.raise_for_status()

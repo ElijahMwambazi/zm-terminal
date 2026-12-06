@@ -499,10 +499,14 @@ A successful page or XLSX response alone is never SUCCESS.
 
 **Errors.** `NO_PUBLICATION` is not used. Each case below re-raises the original for the CLI.
 
-- `httpx.HTTPError` during discovery, a redirect or the download → `source.http_error`. httpx itself rejects a malformed redirect
-  `Location` as a protocol error, so that case lands here too.
+- `httpx.HTTPError` (transport, timeout, status and other HTTP-client failures) during discovery, a redirect or the download →
+  `source.http_error`.
 - `WorldBankOilError` → `source.invalid_response`. This covers URL, discovery, redirect, media, size, magic, decode, layout,
   publication-date, month-key and value failures, and the all-missing workbook.
+- A redirect target that the adapter cannot resolve or validate (for example `Location: https://[` or `//[`) is normalized to
+  `WorldBankOilError("Unexpected World Bank URL")`, so `source.invalid_response`. Some malformed `Location` headers are refused by
+  httpx itself while it reads the response, before the adapter sees them. Those arrive as an httpx protocol error, so they remain
+  `source.http_error`.
 - Neither starts an attempt or touches Oil storage.
 
 **Parser hardening done with this producer.** Demonstrated source-controlled escapes now raise `WorldBankOilError` at their own call.
@@ -514,6 +518,13 @@ The parser is not wrapped in a broad `except`.
   precision or magnitude".
 - A workbook with no published Brent or WTI cell, previously accepted with zero observations → "No published Brent or WTI
   observations".
+- Worksheet cells that openpyxl's read-only mode decodes lazily, while rows are iterated rather than at `load_workbook`: for
+  example `<v>not-a-number</v>` in a numeric cell, an integer longer than Python's 4300-digit conversion limit, a bad shared-string
+  index, a bad date or cell reference, or broken worksheet XML. Each raised `ValueError`, `IndexError` or `ParseError`, and is now
+  "Workbook could not be read". Row materialization sits inside the workbook-decoding boundary and the workbook is always closed.
+  Semantic validation (title, header, units, months, publication date, cells) stays outside that boundary.
+- An unresolvable redirect target (`urljoin`) and a URL that `urlsplit` rejects (malformed brackets) → "Unexpected World Bank
+  URL", without the URL.
 
 Malformed publication dates and other cell types were already `WorldBankOilError`, and corrupt XLSX still reads as "Workbook could
 not be read" without library internals.

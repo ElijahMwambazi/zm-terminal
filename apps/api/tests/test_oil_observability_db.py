@@ -17,6 +17,7 @@ from app.services.oil_store import OilConflictError, save_oil_observations
 from app.services.worldbank_oil import WorldBankOilError
 from test_application_role_privileges import make_env
 from test_oil import NOW, WORKBOOK_URL, make_rows, mock_client, serving, workbook
+from test_oil_observability import LAZY, cell_xml_workbook, redirecting_to
 
 UTC = timezone.utc
 PAIR = ("oil.benchmarks.monthly", "worldbank.pink_sheet")
@@ -32,9 +33,9 @@ def clock(*instants):
     return lambda: queue.pop(0)
 
 
-def importing(env, start=date(2026, 1, 1), end=date(2026, 3, 1), *, book=None, events=(), dry_run=False):
-    return asyncio.run(job.run_import(start, end, dry_run=dry_run, client=mock_client(serving(book=book)), engine=env.app, now=NOW,
-                                      clock=clock(*events) if events else None))
+def importing(env, start=date(2026, 1, 1), end=date(2026, 3, 1), *, book=None, http=None, events=(), dry_run=False):
+    return asyncio.run(job.run_import(start, end, dry_run=dry_run, client=http or mock_client(serving(book=book)), engine=env.app,
+                                      now=NOW, clock=clock(*events) if events else None))
 
 
 @pytest.fixture
@@ -119,6 +120,24 @@ def test_source_errors_are_recorded_without_attempts_or_oil_rows(env):
     assert [(c.checked_at, c.state, c.observation_kind, c.error_code) for c in checks] == [
         (at(m, 1), "error", None, "source.invalid_response") for m in range(3)]
     assert attempts == [] and results == [] and oil_rows(env) == []
+
+
+@pytest.mark.parametrize("http", [
+    lambda: mock_client(serving(book=cell_xml_workbook(LAZY["not-a-number"]))),
+    lambda: mock_client(serving(book=cell_xml_workbook(LAZY["5001-digits"]))),
+    lambda: redirecting_to("https://["),
+    lambda: redirecting_to("//["),
+], ids=["lazy-not-a-number", "lazy-5001-digits", "redirect-https-bracket", "redirect-relative-bracket"])
+def test_lazily_undecodable_cells_and_unresolvable_redirects_are_recorded_as_invalid_responses(env, http):
+    with pytest.raises(WorldBankOilError):
+        importing(env, http=http(), events=(at(0, 1),))
+    checks, attempts, results = ledger(env)
+    assert [(c.checked_at, c.state, c.observation_kind, c.observation_year, c.observation_subperiod, c.observation_published_at,
+             c.error_code) for c in checks] == [(at(0, 1), "error", None, None, None, None, "source.invalid_response")]
+    assert attempts == [] and results == [] and oil_rows(env) == []
+    with pytest.raises(WorldBankOilError):  # the same source in a dry run: it still fails, and records nothing more
+        importing(env, http=http(), dry_run=True)
+    assert len(ledger(env)[0]) == 1
 
 
 def test_a_source_failure_after_a_success_becomes_the_latest_evidence(env):
