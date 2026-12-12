@@ -4,9 +4,13 @@ The first supported source family is the April 2025-January 2026 style bulletin:
 Table 3 contains one national ZMW/kg monthly series and Table 1 repeats the
 last two months. Printed percentage-change columns are deliberately ignored.
 Older ZMK/MT + ZMK/Kg layouts are recognised as unsupported, not repaired.
+
+Source-controlled malformations surface as AgricultureSourceError (never a raw JSONDecodeError, UnicodeDecodeError,
+RecursionError or calendar ValueError); a URL that cannot be parsed is simply not an official Ministry PDF.
 """
 
 import io
+import json
 import re
 from calendar import monthrange
 from dataclasses import dataclass
@@ -70,20 +74,32 @@ class AgricultureRow:
 
 
 def _official_pdf(url: str) -> bool:
-    parsed = urlparse(url)
+    try:  # urlparse() and .hostname raise ValueError for malformed (e.g. bracketed) hosts: such a URL is not official
+        parsed = urlparse(url)
+        host = parsed.hostname
+    except ValueError:
+        return False
     return (
         parsed.scheme == "https"
-        and parsed.hostname in ALLOWED_HOSTS
+        and host in ALLOWED_HOSTS
         and parsed.path.lower().startswith("/wp-content/uploads/")
         and parsed.path.lower().endswith(".pdf")
     )
 
 
+# WordPress REST `date`: local site time, "YYYY-MM-DDTHH:MM:SS". Only the calendar date is claimed (never an instant), but the
+# whole value must have this shape: a prefix-only read would accept ISO week dates ("2026-W21-3"), basic dates ("20260521")
+# or trailing junk and could misorder publications.
+_MEDIA_DATE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}")
+
+
 def _publication_date(value: object) -> date:
     if not isinstance(value, str):
         raise AgricultureSourceError("Ministry media item has no publication date")
+    if not _MEDIA_DATE.fullmatch(value):
+        raise AgricultureSourceError("Ministry media publication date is invalid")
     try:
-        return date.fromisoformat(value[:10])
+        return datetime.fromisoformat(value).date()
     except ValueError as exc:
         raise AgricultureSourceError("Ministry media publication date is invalid") from exc
 
@@ -100,7 +116,10 @@ async def discover_bulletins(client: httpx.AsyncClient) -> list[Bulletin]:
             headers={"User-Agent": "ZM-Terminal/0.1 (Ministry of Agriculture market bulletin importer)"},
         )
         response.raise_for_status()
-        payload = response.json()
+        try:
+            payload = response.json()
+        except (json.JSONDecodeError, UnicodeDecodeError, RecursionError) as exc:
+            raise AgricultureSourceError("Ministry media API returned invalid JSON") from exc
         if not isinstance(payload, list):
             raise AgricultureSourceError("Ministry media API returned an unexpected shape")
         for item in payload:
@@ -174,8 +193,13 @@ def _period(text: str) -> tuple[date, date]:
     )
     if not match:
         raise AgricultureSourceError("Bulletin reporting period not identified")
-    first = date(int(match.group(3)), _month_number(match.group(2)), int(match.group(1)))
-    last = date(int(match.group(6)), _month_number(match.group(5)), int(match.group(4)))
+    try:
+        first = date(int(match.group(3)), _month_number(match.group(2)), int(match.group(1)))
+        last = date(int(match.group(6)), _month_number(match.group(5)), int(match.group(4)))
+    except ValueError as exc:  # e.g. 31 February, day 00, year 0000 (AgricultureSourceError from _month_number passes through)
+        if isinstance(exc, AgricultureSourceError):
+            raise
+        raise AgricultureSourceError("Bulletin reporting period is not a valid calendar date") from exc
     if first > last:
         raise AgricultureSourceError("Bulletin reporting period is inverted")
     return first, last
