@@ -3,7 +3,8 @@
 Status: storage foundation only. Migration `db/init/018_market_data_observability.sql`, adapter `apps/api/app/services/data_observability.py`,
 tests `apps/api/tests/test_data_observability.py` (offline) and `test_data_observability_db.py` / `test_application_role_privileges.py`
 (disposable PostgreSQL). Producers: the manual IMF Copper importer (section 20), the manual Bitstamp BTC/USD daily importer (section 21), the manual
-World Bank Oil Brent/WTI monthly importer (section 22) and the manual ERB fuel archive importer (section 23). No other job, and no API
+World Bank Oil Brent/WTI monthly importer (section 22), the manual ERB fuel archive importer (section 23) and the manual Ministry of
+Agriculture market-bulletin importer (section 24). No other job, and no API
 or UI, uses it yet.
 
 ## 1. Purpose
@@ -290,8 +291,8 @@ source observation, never a stored outcome.
 
 ## 19. Not implemented
 
-- integration of the remaining jobs (only the IMF Copper, Bitstamp BTC/USD daily, World Bank Oil and ERB fuel archive importers write
-  to the ledger; sections 20-23)
+- integration of the remaining jobs (only the IMF Copper, Bitstamp BTC/USD daily, World Bank Oil, ERB fuel archive and Ministry
+  agriculture bulletin importers write to the ledger; sections 20-24)
 - provider polling
 - automatic ingestion
 - scheduling
@@ -690,3 +691,198 @@ media listing" instead of the JSON decoder's message.
 multiple monthly PDFs, missing documents, OCR, reconciliation and requested-month discovery. It needs its own observability design
 and writes nothing to the ledger. **No freshness yet**: no Fuel `FreshnessPolicy`, no `evaluate_freshness`; the fuel API and the
 view's newest-month note are unchanged.
+
+## 24. Fifth producer: Ministry agriculture bulletins
+
+`apps/api/app/jobs/backfill_agriculture.py` (manual, `python -m app.jobs.backfill_agriculture`) imports national-average maize and soya
+bean prices from the Ministry of Agriculture (Department of Agribusiness and Marketing) monthly market-information bulletins, found
+through the Ministry's WordPress media API. Tests: `apps/api/tests/test_agriculture_observability.py` (offline, real locally generated
+PDFs, including the adapter hardening) and `test_agriculture_observability_db.py` (all migrations, real application-role login).
+
+**Keys.** `OBSERVABILITY_DATASET_KEY = "agriculture.maize_soya.monthly"`, `OBSERVABILITY_SOURCE_KEY = "moa.market_bulletins"`, constants
+beside the job. They are never derived from the range, a commodity, a bulletin URL, a publication date, a search term or a title.
+
+**A discovered collection.** Unlike sections 20-23, the source is a set of documents: both media searches ("market bulletin",
+"market") are read completely and merged, every relevant official PDF is downloaded and classified (supported Layout B, unsupported layout, or invalid),
+supported bulletins are parsed strictly, and the same logical observation published by several bulletins is reconciled. One complete
+discovery/import run is one source lifecycle:
+
+- one source check per run;
+- at most one ingestion attempt; never one per commodity or per bulletin.
+
+**Complete discovery.** Each search is paginated (`per_page=100`, `orderby=id&order=asc`, up to `MAX_MEDIA_PAGES = 20`). WordPress
+order alone never proves completeness, so a listing is accepted only if:
+
+- every page carries numeric `X-WP-Total` and `X-WP-TotalPages`, with `TotalPages = ceil(Total / 100)`;
+- every page reports the same pair (a listing that changes mid-crawl is refused);
+- each page holds exactly the item count those imply (no short, empty-early or overfull page);
+- every item has a positive integer `id`, strictly increasing across the whole search (no repeated, reordered or shifted page).
+
+A listing claiming more than 20 pages is refused after its first page, never truncated. Any violation is `AgricultureSourceError`
+(`source.invalid_response`); a page the server refuses (`rest_post_invalid_page_number`) is `source.http_error`.
+
+**Relevance is separate from layout support.** A candidate must be an official PDF (below) whose title or file name says
+"bulletin", or names a `<Month> <YYYY> to <Month> <YYYY>` reporting range (the verified Layout B upload is
+`April-2025-to-January-2026-final.docx.pdf`, without the word). "market" alone is not enough, so an "Agricultural Market Assessment"
+report is ignored instead of becoming `source.unsupported_layout`. A redesigned bulletin is still found by its name, whatever its
+layout. This is a heuristic from the known uploads (research: `docs/research/zambia-agriculture-sources.md`): a genuine bulletin
+named with neither marker would be missed, and an unrelated document called a bulletin, or an unrelated report named by a
+`<Month> <YYYY> to <Month> <YYYY>` range, would be classified (and could raise `source.unsupported_layout`).
+
+**Duplicate media entries.** Entries are grouped by URL across both searches before any decision, so the outcome never depends on
+search or listing order:
+
+- a URL is relevant if any of its entries is relevant; its title is then the smallest relevant title;
+- every entry of a relevant URL must carry the same valid upload timestamp (to the second). Different timestamps are
+  inconsistent chronology: `source.invalid_response`, before any download or reconciliation;
+- identical duplicates collapse.
+
+**Official URLs, safety, scope and redirects.** Discovery classifies each media item in this order, and the URL path is never
+consulted before authority and safety are settled, so a relevant official PDF cannot disappear because its path is damaged:
+
+1. **MIME.** Only `application/pdf` media items are PDF candidates.
+2. **Authority** (path syntax not consulted). A URL points at the Ministry only with scheme `https` and an authority that is
+   exactly `www.agriculture.gov.zm` or `agriculture.gov.zm` (case-insensitive): no userinfo, no port (not even `:443`), no
+   malformed port or host, no other host. Anything else (foreign hosts, unparseable authorities such as `https://[`) is
+   **excluded**: it is not Ministry evidence.
+3. **Relevance** (above), from title and file name, grouped by URL across both searches. An unrelated document is **ignored**,
+   whatever its URL looks like.
+4. **Safety**, for relevant official candidates. The URL must use only RFC 3986 characters with valid `%` escapes, httpx (the
+   parser that fetches it) must accept it and agree on the official authority, and the literal path and the path httpx would
+   actually request (escapes decoded, dot segments removed) must agree on the upload-PDF scope. A JSON listing can decode to a
+   control character (`\u0000`, DEL, tab), a lone surrogate (`\ud800`), a space, a C1 or non-ASCII character anywhere in the
+   path, including inside `.pdf` or the `/wp-content/uploads/` prefix, and `%2Epdf`, `wp-content%2Fuploads` or
+   `uploads/../..` make the two path views disagree. Any of these is **unsafe**: the importer cannot evaluate the candidate,
+   and it may be the newest bulletin or carry conflicting evidence, whatever its upload date. Discovery fails the collection
+   with `AgricultureSourceError` (`source.invalid_response`) before any download. Every relevant candidate is checked before
+   the duplicate-date rule, so the outcome is independent of listing and search order. The URL is never repaired, re-encoded
+   or requested.
+5. **Scope.** A safe, structurally valid official URL whose path is not under `/wp-content/uploads/` ending `.pdf` (another
+   directory, `.docx`, `.pdf.html`) is **excluded** as out of scope. Only upload PDFs are bulletins.
+
+`fetch_pdf` independently refuses any URL that is not a safe official upload PDF in this sense before making a request. A
+non-official `MOA_MEDIA_URL` setting is a configuration error (`RuntimeError`) raised before
+any request; it records nothing. Every media and PDF request passes `follow_redirects=False`, which overrides an injected client
+configured to follow redirects. A 3xx therefore raises `HTTPStatusError` (`source.http_error`), and no redirect destination,
+foreign or official, is fetched.
+
+**Future observations.** Every observation from every supported bulletin must fall in or before the current UTC calendar month
+(the month of `now` converted to UTC, the same rule as the `--to` check; a naive `now` is taken as UTC). The instant
+2026-11-30T22:30Z is November whether it is supplied as `Z` or as 2026-12-01T00:30+02:00. A later one is `AgricultureSourceError` (`source.invalid_response`). It is
+checked over the whole collection, before reconciliation, latest selection or the range filter, so a historical request cannot
+hide it.
+
+**Source latest: newest reconciled usable month.** After reconciliation the SUCCESS check records
+`max(row.period_start for row in unique.values())` as `ObservationId.month(...)`.
+
+- MONTH, not DATE: each row is a monthly national average (`period_start`..`period_end` spans the calendar month); the logical
+  observation is the month, not its first day.
+- It comes from usable rows only, never from the requested `--to`, the media date, the newest file name, the publication date
+  alone or retrieval time.
+- `--from`/`--to` narrow only what is stored: discovery and parsing always cover the whole collection first. A request for
+  2025-04..2025-06 against a collection usable through 2026-01 stores April to June and records MONTH 2026-01.
+
+**`published_at` is NULL.** The rows keep `publication_date` with `publication_date_source = media_upload`: date-level provenance
+from the WordPress upload date. It is not an established publication instant, so nothing is fabricated from it, the observation
+month, `retrieved_at` or `checked_at`.
+
+**Source evolution.** An old unsupported bulletin is coverage information; a new one means the importer may no longer understand
+the current source. From the actual discovered collection, with each relevant bulletin's media date:
+
+Upload order is a **conservative heuristic**, not publication chronology. The WordPress upload date is metadata: an older
+bulletin re-uploaded later (or a supported bulletin uploaded after a newer redesigned one) can be misclassified. A re-uploaded
+old-layout bulletin dated on or after the newest supported one fails the run as `source.unsupported_layout` even though nothing
+changed; the opposite order can let an unsupported bulletin pass as historical. The bias is deliberately towards failing closed.
+Upload dates never establish authoritative publication chronology, observation identity or `published_at`.
+
+- An `UnsupportedLayoutError` bulletin dated **strictly before** the newest supported bulletin is historical coverage: counted in
+  `documents_unsupported`, and the run may still be SUCCESS (the known older ZMK/MT layouts).
+- An unsupported bulletin dated **on or after** the newest supported bulletin, the same date included, is unresolved content at the
+  current source vintage. The run fails closed with `UnsupportedLayoutError`, recorded as ERROR `source.unsupported_layout`.
+  Otherwise the previous successful month would keep looking current while the source had moved on.
+- Relevant bulletins that are all unsupported: ERROR `source.unsupported_layout`.
+- `source.unsupported_layout` is a code within the existing error-code grammar (section 13); the ledger and migration are unchanged.
+  It separates "the source changed beyond importer support" from a malformed response.
+
+**Collection failures.**
+
+- Media discovery that succeeds but yields no relevant Ministry bulletin: for this historical collection that is a contract
+  failure, `AgricultureSourceError`, so `source.invalid_response`. Never `NO_PUBLICATION`.
+- Repeated observations across bulletins collapse when identical. Conflicting values raise `AgricultureSourceError`
+  (`source.invalid_response`) before persistence; neither the newest nor the oldest publication is silently chosen.
+
+**When SUCCESS is recorded.** Only after all of these succeeded, with `checked_at` read afterwards:
+
+1. every page of both media searches;
+2. payload and pagination validation (complete, consistent listings);
+3. identification of the relevant official bulletin URLs;
+4. publication-date validation, with consistent dates for duplicate entries;
+5. the download of every relevant bulletin;
+6. the classification of each document;
+7. the complete parse of every supported document;
+8. no observation after the current UTC month, and reconciliation of repeated observations;
+9. no unresolved unsupported layout at or after the newest supported publication;
+10. at least one usable observation.
+
+An HTTP 200 from WordPress is never SUCCESS.
+
+**Errors.** Each case re-raises the original for the CLI, and none starts an attempt or touches Agriculture storage.
+
+- `httpx.HTTPError` (media search or bulletin download) → `source.http_error`.
+- `UnsupportedLayoutError` from the source-evolution rule → `source.unsupported_layout`.
+- Any other `AgricultureSourceError` (JSON, pagination, shape, item, date, conflicting upload dates, content type, size, PDF,
+  text layer, period, future observation, structure, conflict, empty collection, a relevant official bulletin whose URL cannot
+  be fetched safely) → `source.invalid_response`.
+
+**Adapter hardening done with this producer.** Each demonstrated escape is fixed at its own call:
+
+- Media JSON decoding: `JSONDecodeError`, `UnicodeDecodeError`, deep-nesting `RecursionError` and the integer-digit limit
+  (a 5,000-digit number raises a plain `ValueError`) → "Ministry media API returned invalid JSON". Only that call is guarded;
+  `httpx.HTTPError` is not caught there.
+- `_official_pdf`: a malformed URL (`https://[`, `https://user@[`, `https://[zz]/...`) made `urlparse`/`.hostname` raise
+  `ValueError` and broke the whole discovery. A malformed *authority* is now "not official": excluded like any foreign URL,
+  never echoed. (A malformed *path* on an official authority is the safety step above: it fails the collection when the
+  bulletin is relevant, wherever the damage sits.) The check stays
+  strict: https, an official Ministry host, `/wp-content/uploads/`, `.pdf`.
+- `_publication_date`: only the first ten characters were read, so an ISO week date (`2026-W21-3`, read as 2026-05-20), a basic
+  date (`20260521`) or trailing junk was accepted and could reorder publications, which now matters for the source-evolution rule.
+  The value must be a whole WordPress `YYYY-MM-DDTHH:MM:SS` datetime; only its calendar date is used.
+- `_period`: day/month/year from the bulletin were passed straight to `date(...)`, so 31 February, day 00, year 0000 or day 32
+  raised `ValueError`. They are now "Bulletin reporting period is not a valid calendar date".
+- `_month_starts`: it computed the month after the last one, so a period ending in December 9999 raised `ValueError`. It now
+  enumerates exactly the months in range, and the ten-month span is checked before any list is built. Such a period then parses
+  and is rejected by the importer as a future observation.
+- Probed and already bounded, so unchanged: huge or long-fraction numeric tokens stay exact `Decimal` (no float); malformed,
+  truncated, empty and text-less PDFs were already `AgricultureSourceError` from `extract_pdf_text`.
+
+**Range errors are caller errors.** `start > end` and `end` after the current month fail before any request: no check, no attempt,
+no store. A valid range holding no usable row records the SUCCESS check, with no attempt and no store.
+
+**Write order, failures, transactions.** As in sections 20-23:
+
+```
+source check (SUCCESS) -> attempt (linked) -> Agriculture store transaction -> terminal result
+```
+
+- Every database call runs through `asyncio.to_thread`.
+- Success, including a no-op rerun, is `success`.
+- `AgricultureConflictError` → `store.conflict`; any other store exception → `store.error`. The original is re-raised, and the
+  store's whole-transaction rollback is unchanged. No price or URL reaches the ledger.
+- A failed SUCCESS check or attempt write stops before the store.
+- A failed terminal write fails the job and leaves the attempt open, possibly after the rows committed. A failed terminal or source
+  ERROR write propagates chained to the original failure.
+- Nothing is compensated. A rerun records a new check and attempt and finishes as a successful no-op; the old attempt stays open.
+- The four records are separate transactions.
+
+**Dry run.** It still searches, discovers, downloads, classifies, parses, reconciles, applies the source-evolution rule, counts and
+selects. It writes no evidence, reads no ledger and acquires no database engine, for valid, invalid and unsupported-current sources.
+
+**Event clock.** `run_backfill(..., now=None, clock=None)`, as in section 23: `now` is today for the range check and the stored
+`retrieved_at`; `clock` supplies `checked_at`, `started_at` and `finished_at` (fixed `now` when only `now` is given, otherwise the
+aware system UTC clock) and is passed through when the job opens its own HTTP client.
+
+**CLI.** stdout fields are unchanged; no ids, ledger state, prices or document text are printed. stderr stays the bounded adapter
+message (a malformed media listing now prints "Ministry media API returned invalid JSON" instead of `JSONDecodeError`).
+
+**No freshness yet**: no Agriculture `FreshnessPolicy`, no `evaluate_freshness`; the Agriculture API and its stale UI behavior are
+unchanged.
