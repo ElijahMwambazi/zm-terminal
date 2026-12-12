@@ -80,7 +80,9 @@ class AgricultureRow:
 
 def _official_url(url: str) -> bool:
     """https and an authority that is exactly an official Ministry host: no userinfo, no port (not even :443), no other host.
-    urlparse() and .hostname raise ValueError for malformed hosts (`https://[`): such a URL is not official."""
+    urlparse() and .hostname raise ValueError for malformed hosts (`https://[`): such a URL is not official. The URL must also
+    parse with httpx, the parser that fetches it: a JSON-decoded control character (`\\u0000`) raises httpx.InvalidURL and a
+    lone surrogate (`\\ud800`) UnicodeEncodeError there, which would otherwise escape at fetch time without a source check."""
     if not isinstance(url, str):
         return False
     try:
@@ -88,7 +90,13 @@ def _official_url(url: str) -> bool:
         host = parsed.hostname
     except ValueError:
         return False
-    return parsed.scheme == "https" and parsed.netloc.lower() in ALLOWED_HOSTS and host in ALLOWED_HOSTS
+    if not (parsed.scheme == "https" and parsed.netloc.lower() in ALLOWED_HOSTS and host in ALLOWED_HOSTS):
+        return False
+    try:
+        fetched = httpx.URL(url)
+    except (httpx.InvalidURL, UnicodeEncodeError):
+        return False
+    return fetched.scheme == "https" and fetched.host in ALLOWED_HOSTS and fetched.port is None and not fetched.userinfo
 
 
 def _official_pdf(url: str) -> bool:

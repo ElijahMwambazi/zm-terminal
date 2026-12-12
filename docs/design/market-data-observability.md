@@ -726,8 +726,8 @@ A listing claiming more than 20 pages is refused after its first page, never tru
 `April-2025-to-January-2026-final.docx.pdf`, without the word). "market" alone is not enough, so an "Agricultural Market Assessment"
 report is ignored instead of becoming `source.unsupported_layout`. A redesigned bulletin is still found by its name, whatever its
 layout. This is a heuristic from the known uploads (research: `docs/research/zambia-agriculture-sources.md`): a genuine bulletin
-named with neither marker would be missed, and an unrelated document called a bulletin would be classified (and could raise
-`source.unsupported_layout`).
+named with neither marker would be missed, and an unrelated document called a bulletin, or an unrelated report named by a
+`<Month> <YYYY> to <Month> <YYYY>` range, would be classified (and could raise `source.unsupported_layout`).
 
 **Duplicate media entries.** Entries are grouped by URL across both searches before any decision, so the outcome never depends on
 search or listing order:
@@ -739,14 +739,18 @@ search or listing order:
 
 **Official URLs and redirects.** A URL is official only with scheme `https` and an authority that is exactly
 `www.agriculture.gov.zm` or `agriculture.gov.zm` (case-insensitive): no userinfo, no port (not even `:443`), no malformed port,
-no other host. PDFs additionally need `/wp-content/uploads/` and `.pdf`. Others are skipped in discovery and refused by
+no other host. The URL must also parse with httpx, the parser that fetches it: a JSON listing can decode to a control character
+(`\u0000`, DEL, tab) or a lone surrogate (`\ud800`) that `urlparse()` accepts but httpx rejects (`InvalidURL` /
+`UnicodeEncodeError`), which would otherwise escape at fetch time without a source check. PDFs additionally need
+`/wp-content/uploads/` and `.pdf`. Others are skipped in discovery and refused by
 `fetch_pdf` before any request. A non-official `MOA_MEDIA_URL` setting is a configuration error (`RuntimeError`) raised before
 any request; it records nothing. Every media and PDF request passes `follow_redirects=False`, which overrides an injected client
 configured to follow redirects. A 3xx therefore raises `HTTPStatusError` (`source.http_error`), and no redirect destination,
 foreign or official, is fetched.
 
 **Future observations.** Every observation from every supported bulletin must fall in or before the current UTC calendar month
-(the month of `now`, the same rule as the `--to` check). A later one is `AgricultureSourceError` (`source.invalid_response`). It is
+(the month of `now` converted to UTC, the same rule as the `--to` check; a naive `now` is taken as UTC). The instant
+2026-11-30T22:30Z is November whether it is supplied as `Z` or as 2026-12-01T00:30+02:00. A later one is `AgricultureSourceError` (`source.invalid_response`). It is
 checked over the whole collection, before reconciliation, latest selection or the range filter, so a historical request cannot
 hide it.
 

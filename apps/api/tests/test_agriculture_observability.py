@@ -6,8 +6,9 @@ real-PostgreSQL proof is in test_agriculture_observability_db.py."""
 
 import asyncio
 import inspect
+import json
 import threading
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
 import httpx
@@ -943,6 +944,51 @@ def test_fetch_refuses_a_non_official_authority_without_any_request():
     assert seen == []
 
 
+# Characters a JSON listing can carry ("\\u0000", "\\ud800") that pass urlparse() but break httpx at fetch time.
+UNFETCHABLE = {"nul": "\x00", "lone-surrogate": "\ud800", "del": "\x7f", "tab": "\t"}
+
+
+def json_media(items):
+    """The media API answering with real JSON bytes (ensure_ascii escapes), so the URLs are produced by actual JSON decoding."""
+    items = with_ids(items)
+    return lambda request: httpx.Response(200, content=json.dumps(items).encode("ascii"), headers={
+        "content-type": "application/json", "X-WP-Total": str(len(items)), "X-WP-TotalPages": "1"})
+
+
+@pytest.mark.parametrize("char", UNFETCHABLE.values(), ids=UNFETCHABLE.keys())
+def test_a_url_the_fetch_parser_rejects_is_not_official_and_is_never_requested(char):
+    url = f"{UPLOADS}/2026/06/Market-Bulletin{char}June.pdf"
+    assert moa_agriculture._official_url(url) is False and moa_agriculture._official_pdf(url) is False
+    seen = []
+    with pytest.raises(AgricultureSourceError, match="Refusing non-Ministry PDF URL"):
+        run(moa_agriculture.fetch_pdf(serving(seen=seen), moa_agriculture.Bulletin(url, date(2026, 6, 1), "x")))
+    assert seen == []
+
+
+def unfetchable(char):
+    return {"source_url": f"{UPLOADS}/2026/06/Market-Bulletin{char}June.pdf", "mime_type": "application/pdf",
+            "title": {"rendered": "Market Information Bulletin"}, "date": "2026-06-30T09:00:00"}  # newer than APR
+
+
+@pytest.mark.parametrize("char", UNFETCHABLE.values(), ids=UNFETCHABLE.keys())
+def test_a_json_decoded_unfetchable_url_is_skipped_like_a_foreign_one(monkeypatch, char):
+    bad = unfetchable(char)
+    seen = []
+    ledger = Ledger(monkeypatch)
+    importing(http=serving(seen=seen, media=json_media([*(item(b) for b in COLLECTION), bad])), clock=Clock(T1, T2, T3))
+    assert ledger.names() == ["check", "attempt", "save", "finish"]
+    assert ledger.events[0][3].state is SourceCheckState.SUCCESS
+    assert not [u for u in seen if "June" in u]
+
+
+@pytest.mark.parametrize("char", UNFETCHABLE.values(), ids=UNFETCHABLE.keys())
+def test_a_listing_of_only_unfetchable_urls_records_an_invalid_response(monkeypatch, char):
+    ledger = Ledger(monkeypatch)
+    with pytest.raises(AgricultureSourceError):
+        importing(http=serving(media=json_media([unfetchable(char)])), clock=Clock(T1))
+    assert ledger.events == [check(SourceCheckState.ERROR, T1, code="source.invalid_response")]
+
+
 def redirect_to(location):
     return lambda request: httpx.Response(302, headers={"location": location})
 
@@ -1007,6 +1053,32 @@ def test_the_future_boundary_is_the_current_utc_calendar_month(monkeypatch, now,
         assert ledger.events == [check(SourceCheckState.ERROR, T1, code="source.invalid_response")]
 
 
+@pytest.mark.parametrize("now", [
+    datetime(2026, 11, 30, 22, 30, tzinfo=UTC),
+    datetime(2026, 12, 1, 0, 30, tzinfo=timezone(timedelta(hours=2))),  # the same instant: still November in UTC
+], ids=["utc", "plus-two"])
+def test_the_current_month_is_taken_in_utc_whatever_the_offset_of_now(monkeypatch, now):
+    ledger = Ledger(monkeypatch)
+    with pytest.raises(AgricultureSourceError, match="future observation period"):
+        importing(http=serving([*COLLECTION, FUTURE_MONTH]), now=now, clock=Clock(T1))  # FUTURE_MONTH ends Dec 2026
+    assert ledger.events == [check(SourceCheckState.ERROR, T1, code="source.invalid_response")]
+
+
+def test_a_negative_offset_does_not_hold_back_the_utc_month(monkeypatch):
+    now = datetime(2026, 11, 30, 22, 30, tzinfo=timezone(timedelta(hours=-2)))  # 2026-12-01T00:30Z: December in UTC
+    ledger = Ledger(monkeypatch)
+    importing(http=serving([*COLLECTION, FUTURE_MONTH]), now=now, clock=Clock(T1, T2, T3))
+    assert ledger.events[0] == check(SourceCheckState.SUCCESS, T1, Observation(ObservationId.month(2026, 12)))
+
+
+def test_the_range_check_uses_the_same_utc_month(monkeypatch):
+    ledger = Ledger(monkeypatch)
+    plus_two = datetime(2026, 12, 1, 0, 30, tzinfo=timezone(timedelta(hours=2)))
+    with pytest.raises(ValueError, match="--to must not be in the future"):
+        importing(date(2026, 12, 1), date(2026, 12, 1), http=serving(), now=plus_two, clock=Clock())
+    assert ledger.events == []
+
+
 # ------------------------------------------------------------------------------------------- dry runs of every new failure
 REMEDIATION_FAILURES = {
     **PAGINATION_FAILURES,
@@ -1017,6 +1089,8 @@ REMEDIATION_FAILURES = {
                                                         layout_b(9999, 3))]),
     "range-named-redesign": lambda: serving([*COLLECTION, RANGE_NAMED_REDESIGN]),
     "redirect": lambda: serving(follow_redirects=True, download=redirect_to("https://evil.example/x.pdf")),
+    "unfetchable-nul-only": lambda: serving(media=json_media([unfetchable("\x00")])),
+    "unfetchable-surrogate-only": lambda: serving(media=json_media([unfetchable("\ud800")])),
 }
 
 

@@ -118,7 +118,8 @@ async def _read_collection(client: httpx.AsyncClient, now: datetime):
     # An observation after the current UTC month (the same clock and month rule as the range check) cannot be genuine. It is
     # rejected over the whole collection, before reconciliation, latest selection or the range filter: a historical request
     # must not hide future source evidence.
-    current_month = date(now.year, now.month, 1)
+    utc_now = now.astimezone(timezone.utc) if now.tzinfo is not None else now
+    current_month = date(utc_now.year, utc_now.month, 1)
     if any(row.period_start > current_month for row in all_rows):
         raise moa_agriculture.AgricultureSourceError("Ministry bulletin reports a future observation period")
 
@@ -158,7 +159,10 @@ async def run_backfill(
     if clock is None:
         clock = (lambda: now) if now is not None else _utc_now
     now = now or _utc_now()
-    validate_range(start, end, today=now.date())  # a caller error before any request: no source check
+    # The importer's calendar is UTC: an aware `now` in another offset is converted (2026-12-01T00:30+02:00 is still November);
+    # a naive `now` is taken as UTC, as before.
+    utc_now = now.astimezone(timezone.utc) if now.tzinfo is not None else now
+    validate_range(start, end, today=utc_now.date())  # a caller error before any request: no source check
     if client is None:
         async with httpx.AsyncClient(verify=_ssl_context()) as owned:
             return await run_backfill(start, end, dry_run=dry_run, client=owned, engine=engine, now=now, clock=clock)

@@ -5,7 +5,7 @@ ledger: SELECT/INSERT)."""
 
 import asyncio
 from dataclasses import replace
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
 import httpx
@@ -19,8 +19,8 @@ from app.services.data_freshness import Observation, ObservationId, SourceCheck,
 from app.services.data_observability import IngestionTimestamps, fetch_ingestion_timestamps, fetch_latest_source_check
 from app.services.moa_agriculture import AgricultureSourceError, UnsupportedLayoutError
 from test_agriculture import NOW
-from test_agriculture_observability import (APR, APR_TO_JUN, APR_URL, COLLECTION, CURRENT_MONTH, INVALID_SOURCES, MAR,
-                                            NEWER_UNSUPPORTED, REMEDIATION_FAILURES, REPORT, SAME_DATE_UNSUPPORTED, bulletin,
+from test_agriculture_observability import (APR, APR_TO_JUN, APR_URL, COLLECTION, CURRENT_MONTH, FUTURE_MONTH, INVALID_SOURCES,
+                                            MAR, NEWER_UNSUPPORTED, REMEDIATION_FAILURES, REPORT, SAME_DATE_UNSUPPORTED, bulletin,
                                             layout_b, redirect_to, serving, two_page_serving)
 from test_application_role_privileges import make_env
 
@@ -38,8 +38,8 @@ def clock(*instants):
     return lambda: queue.pop(0)
 
 
-def importing(env, start=APR_TO_JUN[0], end=APR_TO_JUN[1], *, http=None, events=(), dry_run=False):
-    return asyncio.run(job.run_backfill(start, end, dry_run=dry_run, client=http or serving(), engine=env.app, now=NOW,
+def importing(env, start=APR_TO_JUN[0], end=APR_TO_JUN[1], *, http=None, events=(), dry_run=False, now=NOW):
+    return asyncio.run(job.run_backfill(start, end, dry_run=dry_run, client=http or serving(), engine=env.app, now=now,
                                         clock=clock(*events) if events else None))
 
 
@@ -201,7 +201,7 @@ def test_dry_run_leaves_the_ledger_and_agriculture_untouched(env):
 # ===================================================================================== remediation (independent review)
 @pytest.mark.parametrize("name", ["premature-termination", "repeated-page", "total-changes-between-pages",
                                   "excessive-pagination", "json-int-limit", "conflicting-upload-dates", "future-observation",
-                                  "year-9999"])
+                                  "year-9999", "unfetchable-nul-only", "unfetchable-surrogate-only"])
 def test_remediated_source_failures_record_one_invalid_response_and_mutate_nothing(env, name):
     importing(env, events=(at(0, 1), at(0, 2), at(0, 3)))  # an earlier good import: rows that must stay untouched
     before = agriculture_rows(env)
@@ -235,3 +235,13 @@ def test_a_redirect_records_an_http_error_and_is_never_followed(env):
     checks, attempts, results = ledger(env)
     assert summary(checks) == [(*PAIR, at(0, 1), "error", None, None, None, None, "source.http_error")]
     assert attempts == [] and results == [] and agriculture_rows(env) == []
+
+
+def test_a_future_month_under_a_positive_offset_now_records_an_invalid_response(env):
+    importing(env, events=(at(0, 1), at(0, 2), at(0, 3)))
+    before = agriculture_rows(env)
+    plus_two = datetime(2026, 12, 1, 0, 30, tzinfo=timezone(timedelta(hours=2)))  # 2026-11-30T22:30Z: November in UTC
+    with pytest.raises(AgricultureSourceError, match="future observation period"):
+        importing(env, http=serving([*COLLECTION, FUTURE_MONTH]), events=(at(5, 1),), now=plus_two)
+    assert fetch_latest_source_check(*PAIR, engine=env.app) == SourceCheck(SourceCheckState.ERROR, at(5, 1))
+    assert agriculture_rows(env) == before
