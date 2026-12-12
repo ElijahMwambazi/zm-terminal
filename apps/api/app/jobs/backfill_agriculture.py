@@ -9,13 +9,15 @@ batch. Output is counts only; raw PDF text and prices are never logged or stored
 Observability (non-dry-run only; docs/design/market-data-observability.md, "Fifth producer: Ministry agriculture bulletins"):
 one source check and at most one ingestion attempt per run, under the stable pair (agriculture.maize_soya.monthly,
 moa.market_bulletins), for the whole collection (never per commodity or per bulletin). The SUCCESS check is recorded only after
-both media searches, the download and classification of every relevant bulletin, the strict parse of every supported one, the
-cross-publication reconciliation and the source-evolution check succeeded; its latest observation is the newest MONTH among the
+every page of both media searches, the download and classification of every relevant bulletin, the strict parse of every
+supported one, the rejection of any observation after the current UTC month, the cross-publication reconciliation and the
+source-evolution check succeeded; its latest observation is the newest MONTH among the
 deduplicated usable rows (never the requested range, the media date or a file name), with published_at NULL (the media upload
 date is date-level provenance, not a publication instant). An unsupported layout strictly older than the newest supported
 bulletin is historical coverage (counted); an unsupported bulletin on or after that date, or a collection with no supported
-bulletin, means the importer no longer understands the current source: source.unsupported_layout. An empty relevant collection
-and conflicting publications are source.invalid_response; transport/status failures are source.http_error. None of these starts
+bulletin, means the importer no longer understands the current source: source.unsupported_layout. An empty relevant collection,
+incomplete pagination, conflicting upload dates, future observations and conflicting publications are
+source.invalid_response; transport/status failures are source.http_error. None of these starts
 an attempt. Then, only when rows are selected: an attempt linked to the check -> Agriculture store -> terminal result (success,
 including a no-op; or store.conflict / store.error). Range errors are caller errors found before any request: nothing is
 recorded. Each record is its own transaction; ledger failures fail the job closed and a failed terminal result leaves the
@@ -112,6 +114,13 @@ async def _read_collection(client: httpx.AsyncClient, now: datetime):
             continue
         supported_dates.append(bulletin.publication_date)
         all_rows.extend(rows)
+
+    # An observation after the current UTC month (the same clock and month rule as the range check) cannot be genuine. It is
+    # rejected over the whole collection, before reconciliation, latest selection or the range filter: a historical request
+    # must not hide future source evidence.
+    current_month = date(now.year, now.month, 1)
+    if any(row.period_start > current_month for row in all_rows):
+        raise moa_agriculture.AgricultureSourceError("Ministry bulletin reports a future observation period")
 
     # Collapse repeated publication of the same observation only when the value is identical.
     unique = {}

@@ -8,6 +8,7 @@ from dataclasses import replace
 from datetime import date, datetime, timezone
 from decimal import Decimal
 
+import httpx
 import pytest
 from sqlalchemy import text
 
@@ -18,8 +19,9 @@ from app.services.data_freshness import Observation, ObservationId, SourceCheck,
 from app.services.data_observability import IngestionTimestamps, fetch_ingestion_timestamps, fetch_latest_source_check
 from app.services.moa_agriculture import AgricultureSourceError, UnsupportedLayoutError
 from test_agriculture import NOW
-from test_agriculture_observability import (APR, APR_TO_JUN, APR_URL, COLLECTION, INVALID_SOURCES, MAR, NEWER_UNSUPPORTED,
-                                            SAME_DATE_UNSUPPORTED, bulletin, layout_b, serving)
+from test_agriculture_observability import (APR, APR_TO_JUN, APR_URL, COLLECTION, CURRENT_MONTH, INVALID_SOURCES, MAR,
+                                            NEWER_UNSUPPORTED, REMEDIATION_FAILURES, REPORT, SAME_DATE_UNSUPPORTED, bulletin,
+                                            layout_b, redirect_to, serving, two_page_serving)
 from test_application_role_privileges import make_env
 
 UTC = timezone.utc
@@ -194,3 +196,42 @@ def test_dry_run_leaves_the_ledger_and_agriculture_untouched(env):
         importing(env, http=serving([*COLLECTION, NEWER_UNSUPPORTED]), dry_run=True)
     assert ledger(env) == ([], [], []) and agriculture_rows(env) == []
     assert fetch_latest_source_check(*PAIR, engine=env.app) == SourceCheck(SourceCheckState.NEVER_CHECKED)
+
+
+# ===================================================================================== remediation (independent review)
+@pytest.mark.parametrize("name", ["premature-termination", "repeated-page", "total-changes-between-pages",
+                                  "excessive-pagination", "json-int-limit", "conflicting-upload-dates", "future-observation",
+                                  "year-9999"])
+def test_remediated_source_failures_record_one_invalid_response_and_mutate_nothing(env, name):
+    importing(env, events=(at(0, 1), at(0, 2), at(0, 3)))  # an earlier good import: rows that must stay untouched
+    before = agriculture_rows(env)
+    with pytest.raises(AgricultureSourceError) as raised:
+        importing(env, http=REMEDIATION_FAILURES[name](), events=(at(5, 1),))
+    assert not isinstance(raised.value, UnsupportedLayoutError)
+    checks, attempts, results = ledger(env)
+    assert summary(checks)[1:] == [(*PAIR, at(5, 1), "error", None, None, None, None, "source.invalid_response")]
+    assert len(attempts) == len(results) == 1 and agriculture_rows(env) == before
+    assert fetch_latest_source_check(*PAIR, engine=env.app) == SourceCheck(SourceCheckState.ERROR, at(5, 1))
+
+
+def test_a_two_page_listing_with_the_newest_bulletin_on_page_two_records_its_month(env):
+    result = importing(env, http=two_page_serving(APR), events=(at(0, 1), at(0, 2), at(0, 3)))
+    assert result["in_range"] == 6
+    assert fetch_latest_source_check(*PAIR, engine=env.app) == SourceCheck(SourceCheckState.SUCCESS, at(0, 1), JAN_2026)
+
+
+def test_an_unrelated_market_report_and_a_current_month_bulletin_keep_the_source_healthy(env):
+    importing(env, http=serving([*COLLECTION, REPORT, CURRENT_MONTH]), events=(at(0, 1), at(0, 2), at(0, 3)))
+    assert fetch_latest_source_check(*PAIR, engine=env.app) == SourceCheck(
+        SourceCheckState.SUCCESS, at(0, 1), Observation(ObservationId.month(2026, 11)))
+
+
+def test_a_redirect_records_an_http_error_and_is_never_followed(env):
+    seen = []
+    with pytest.raises(httpx.HTTPStatusError):
+        importing(env, http=serving(seen=seen, follow_redirects=True, download=redirect_to("https://evil.example/x.pdf")),
+                  events=(at(0, 1),))
+    assert not [u for u in seen if "evil" in u]
+    checks, attempts, results = ledger(env)
+    assert summary(checks) == [(*PAIR, at(0, 1), "error", None, None, None, None, "source.http_error")]
+    assert attempts == [] and results == [] and agriculture_rows(env) == []

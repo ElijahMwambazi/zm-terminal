@@ -114,14 +114,38 @@ SAME_DATE_UNSUPPORTED = bulletin(SAME_URL, "2026-05-21T15:00:00", OLD_ZMK)
 COLLECTION = [OLD, MAR, APR]  # documents 3: supported 2, unsupported 1 (older); 11 months x 2 commodities = 22 unique rows
 
 
-def item(b):
-    return {"source_url": b["url"], "mime_type": "application/pdf", "title": {"rendered": b["title"]}, "date": b["date"]}
+def item(b, media_id=None):
+    entry = {"source_url": b["url"], "mime_type": "application/pdf", "title": {"rendered": b["title"]}, "date": b["date"]}
+    return entry if media_id is None else {"id": media_id, **entry}
 
 
-def serving(collection=COLLECTION, *, listing=None, listing_body=None, media=None, download=None, seen=None):
-    """The Ministry WordPress media API (both searches return the same listing) plus the PDF downloads. `media`/`download`
-    override a response (a callable may raise)."""
-    documents = {b["url"]: pdf(b["text"].splitlines()) for b in collection}
+def with_ids(items):
+    """WordPress media ids, ascending in listing order (dict items without one get their position + 1)."""
+    return [{"id": n, **i} if isinstance(i, dict) and "id" not in i else i for n, i in enumerate(items, 1)]
+
+
+def wp_page(request, items, tamper=None):
+    """One page of a WordPress REST collection: `page`/`per_page` honoured, X-WP-Total / X-WP-TotalPages set. `tamper(page,
+    body, headers)` may rewrite both to fake a broken server."""
+    if not isinstance(items, list):
+        body, headers = items, {"X-WP-Total": "1", "X-WP-TotalPages": "1"}
+    else:
+        items = with_ids(items)
+        page, per_page = int(request.url.params.get("page", "1")), int(request.url.params["per_page"])
+        body = items[(page - 1) * per_page:page * per_page]
+        headers = {"X-WP-Total": str(len(items)), "X-WP-TotalPages": str(-(-len(items) // per_page))}
+        if tamper:
+            body, headers = tamper(page, body, headers)
+    return httpx.Response(200, json=body, headers=headers)
+
+
+def serving(collection=COLLECTION, *, listing=None, listing_body=None, by_search=None, tamper=None, media=None, download=None,
+            seen=None, follow_redirects=False, documents=None):
+    """The Ministry WordPress media API (both searches return the same listing unless `by_search` maps a search term to its
+    own) plus the PDF downloads. `media`/`download` override a response (a callable may raise). `follow_redirects` configures
+    the injected client the way a caller might."""
+    pdfs = {b["url"]: pdf(b["text"].splitlines()) for b in collection}
+    pdfs.update({b["url"]: pdf(b["text"].splitlines()) for b in documents or ()})
 
     def handler(request):
         if seen is not None:
@@ -130,12 +154,15 @@ def serving(collection=COLLECTION, *, listing=None, listing_body=None, media=Non
             if media:
                 return media(request)
             if listing_body is not None:
-                return httpx.Response(200, content=listing_body, headers={"content-type": "application/json"})
-            return httpx.Response(200, json=[item(b) for b in collection] if listing is None else listing)
+                return httpx.Response(200, content=listing_body, headers={"content-type": "application/json",
+                                                                          "X-WP-Total": "1", "X-WP-TotalPages": "1"})
+            if by_search is not None:
+                return wp_page(request, by_search[request.url.params["search"]], tamper)
+            return wp_page(request, [item(b) for b in collection] if listing is None else listing, tamper)
         if download:
             return download(request)
-        return httpx.Response(200, content=documents[str(request.url)], headers={"content-type": "application/pdf"})
-    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        return httpx.Response(200, content=pdfs[str(request.url)], headers={"content-type": "application/pdf"})
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=follow_redirects)
 
 
 def run(coro):
@@ -591,7 +618,7 @@ def own_client(monkeypatch, collection=COLLECTION):
 
     def handler(r):
         if "wp-json" in str(r.url):
-            return httpx.Response(200, json=[item(b) for b in collection])
+            return wp_page(r, [item(b) for b in collection])
         return httpx.Response(200, content=documents[str(r.url)], headers={"content-type": "application/pdf"})
     monkeypatch.setattr(job.httpx, "AsyncClient", lambda *a, **k: real(transport=httpx.MockTransport(handler)))
 
@@ -638,7 +665,8 @@ def test_cli_stderr_for_malformed_media_json_is_bounded(monkeypatch, capsys):
     Ledger(monkeypatch)
     real = httpx.AsyncClient
     monkeypatch.setattr(job.httpx, "AsyncClient", lambda *a, **k: real(transport=httpx.MockTransport(
-        lambda r: httpx.Response(200, content=b"{not json", headers={"content-type": "application/json"}))))
+        lambda r: httpx.Response(200, content=b"{not json", headers={"content-type": "application/json", "X-WP-Total": "1",
+                                                                     "X-WP-TotalPages": "1"}))))
     assert job.main(["--from", "2025-04", "--to", "2025-06"]) == 1
     assert capsys.readouterr().err == "backfill failed: Ministry media API returned invalid JSON\n"
 
@@ -659,3 +687,341 @@ def test_no_freshness_evaluation_and_the_adapter_records_nothing():
     adapter = inspect.getsource(moa_agriculture)
     assert "data_observability" not in adapter and "data_freshness" not in adapter
     assert "data_observability" not in inspect.getsource(agriculture_store)
+
+
+# ===================================================================================== remediation (independent review)
+REPORT = bulletin(f"{UPLOADS}/2026/06/Agricultural-Market-Assessment-Report-2026.pdf", "2026-06-20T09:00:00",
+                  "AGRICULTURAL MARKET ASSESSMENT REPORT\nNot a market information bulletin layout",
+                  title="Agricultural Market Assessment Report")
+RANGE_NAMED_REDESIGN = bulletin(f"{UPLOADS}/2026/07/May-2026-to-June-2026.pdf", "2026-07-02T09:00:00",
+                                "MINISTRY OF AGRICULTURE\nA redesigned layout", title="May 2026 to June 2026")
+CONFLICTING_MAR = bulletin(MAR_URL, MAR["date"], layout_b(2025, 3, override={("MAIZE", date(2025, 6, 1)): Decimal("99.99")}))
+FILLERS = [{"source_url": f"{UPLOADS}/2026/01/Fertiliser-Notice-{n}.pdf", "mime_type": "application/pdf",
+            "title": {"rendered": f"Fertiliser notice {n}"}, "date": "2026-01-05T08:00:00"} for n in range(99)]
+
+
+def two_pages(page_two):
+    """101 media items: 99 irrelevant fillers and MAR on page 1 (ids 1-100), then `page_two` (id 101) alone on page 2."""
+    return [*FILLERS, item(MAR), item(page_two)]
+
+
+def two_page_serving(page_two, **kwargs):
+    return serving([MAR, page_two], listing=two_pages(page_two), **kwargs)
+
+
+# ------------------------------------------------------------------------------------------------ 1. complete discovery
+def test_a_101_item_listing_is_read_across_two_pages_and_page_two_evidence_counts(monkeypatch):
+    ledger = Ledger(monkeypatch)
+    seen = []
+    result = importing(http=two_page_serving(APR, seen=seen), clock=Clock(T1, T2, T3))
+    assert len([u for u in seen if "wp-json" in u]) == 4  # two searches x two pages
+    assert (result["documents_discovered"], result["observations_parsed"]) == (2, 22)
+    assert ledger.events[0] == check(SourceCheckState.SUCCESS, T1, JAN_2026)  # Jan 2026 exists only in the page-2 bulletin
+
+
+@pytest.mark.parametrize("page_two,error,code", [(NEWER_UNSUPPORTED, UnsupportedLayoutError, "source.unsupported_layout"),
+                                                 (bulletin(APR_URL, APR["date"], layout_b(2025, 4, override={
+                                                     ("MAIZE", date(2025, 6, 1)): Decimal("99.99")})),
+                                                  AgricultureSourceError, "source.invalid_response")],
+                         ids=["unsupported-on-page-2", "conflict-on-page-2"])
+def test_material_evidence_on_page_two_is_never_missed(monkeypatch, page_two, error, code):
+    ledger = Ledger(monkeypatch)
+    collection = [MAR, APR, page_two] if page_two is NEWER_UNSUPPORTED else [MAR, page_two]
+    listing = [*FILLERS[:98], item(MAR), item(APR), item(page_two)] if page_two is NEWER_UNSUPPORTED else two_pages(page_two)
+    with pytest.raises(error):
+        importing(http=serving(collection, listing=listing), clock=Clock(T1))
+    assert ledger.events == [check(SourceCheckState.ERROR, T1, code=code)]
+
+
+def tampering(fn):
+    return lambda: two_page_serving(APR, tamper=fn)
+
+
+def headers_set(**changes):
+    return lambda page, body, headers: (body, {**headers, **changes})
+
+
+PAGINATION_FAILURES = {
+    "missing-total": tampering(lambda page, body, headers: (body, {"X-WP-TotalPages": headers["X-WP-TotalPages"]})),
+    "non-numeric-total": tampering(headers_set(**{"X-WP-Total": "101abc"})),
+    "negative-pages": tampering(headers_set(**{"X-WP-TotalPages": "-2"})),
+    "pages-disagree-with-total": tampering(headers_set(**{"X-WP-TotalPages": "1"})),
+    "total-changes-between-pages": tampering(lambda page, body, headers: (
+        body, {**headers, "X-WP-Total": "102"} if page == 2 else headers)),
+    "short-first-page": tampering(lambda page, body, headers: (body[:-1] if page == 1 else body, headers)),
+    "premature-termination": tampering(lambda page, body, headers: ([] if page == 2 else body, headers)),
+    "extra-items": tampering(lambda page, body, headers: ([*body, {**body[-1], "id": 999}] if page == 2 else body, headers)),
+    "repeated-page": tampering(lambda page, body, headers: ([{**body[0], "id": 100}] if page == 2 else body, headers)),
+    "missing-id": tampering(lambda page, body, headers: ([{k: v for k, v in body[0].items() if k != "id"}] if page == 2
+                                                         else body, headers)),
+    "boolean-id": tampering(lambda page, body, headers: ([{**body[0], "id": True}] if page == 2 else body, headers)),
+    "excessive-pagination": tampering(headers_set(**{"X-WP-Total": "2100", "X-WP-TotalPages": "21"})),
+    "json-int-limit": lambda: serving(listing_body=b"[" + b"9" * 5000 + b"]"),
+}
+
+
+@pytest.mark.parametrize("name", list(PAGINATION_FAILURES))
+def test_incomplete_or_inconsistent_discovery_is_one_invalid_response_check(monkeypatch, name):
+    ledger = Ledger(monkeypatch)
+    with pytest.raises(AgricultureSourceError) as raised:
+        importing(http=PAGINATION_FAILURES[name](), clock=Clock(T1))
+    assert not isinstance(raised.value, UnsupportedLayoutError)
+    assert ledger.events == [check(SourceCheckState.ERROR, T1, code="source.invalid_response")]
+
+
+def test_excessive_pagination_is_refused_after_the_first_page(monkeypatch):
+    seen = []
+    with pytest.raises(AgricultureSourceError, match="pagination limit"):
+        run(moa_agriculture.discover_bulletins(two_page_serving(
+            APR, seen=seen, tamper=headers_set(**{"X-WP-Total": "2100", "X-WP-TotalPages": "21"}))))
+    assert seen == [str(httpx.URL(moa_agriculture.get_settings().moa_media_url))]  # never crawls on
+
+
+def test_a_missing_page_is_an_http_error(monkeypatch):
+    def media(request):
+        if request.url.params["page"] == "2":
+            return httpx.Response(400, json={"code": "rest_post_invalid_page_number"})
+        return wp_page(request, two_pages(APR))
+    ledger = Ledger(monkeypatch)
+    with pytest.raises(httpx.HTTPStatusError):
+        importing(http=serving([MAR, APR], media=media), clock=Clock(T1))
+    assert ledger.events == [check(SourceCheckState.ERROR, T1, code="source.http_error")]
+
+
+def test_discovery_requests_a_stable_ascending_id_order():
+    seen = []
+
+    def media(request):
+        seen.append(dict(request.url.params))
+        return wp_page(request, [item(APR)])
+    run(moa_agriculture.discover_bulletins(serving([APR], media=media)))
+    assert [(p["search"], p["page"], p["per_page"], p["orderby"], p["order"]) for p in seen] == [
+        ("market bulletin", "1", "100", "id", "asc"), ("market", "1", "100", "id", "asc")]
+
+
+def test_an_empty_listing_with_zero_pages_is_complete_but_still_an_empty_collection(monkeypatch):
+    assert discover(listing=[]) == []
+    ledger = Ledger(monkeypatch)
+    with pytest.raises(AgricultureSourceError, match="No relevant Ministry bulletin"):
+        importing(http=serving(listing=[]), clock=Clock(T1))
+    assert ledger.events == [check(SourceCheckState.ERROR, T1, code="source.invalid_response")]
+
+
+# ------------------------------------------------------------------------------------------------- 2. bulletin relevance
+@pytest.mark.parametrize("title,url,relevant", [
+    ("Agricultural Market Assessment Report", f"{UPLOADS}/2026/06/Agricultural-Market-Assessment-Report-2026.pdf", False),
+    ("Market prices notice", f"{UPLOADS}/2026/06/market.pdf", False),
+    ("Fertiliser notice", f"{UPLOADS}/2026/06/Fertiliser-Notice.pdf", False),
+    ("Market Information Bulletin", f"{UPLOADS}/2024/05/doc.pdf", True),
+    ("", f"{UPLOADS}/2026/06/Market-Bulletin-June-2026.pdf", True),
+    ("", APR_URL, True),  # the verified Layout B upload: named by its reporting range, no "bulletin"
+    ("April 2025 to January 2026 final.docx", f"{UPLOADS}/2026/05/doc.pdf", True),
+    ("Weekly Bulletins", f"{UPLOADS}/2026/06/doc.pdf", True),
+])
+def test_relevance_comes_from_bulletin_metadata_not_from_the_word_market(title, url, relevant):
+    assert moa_agriculture._relevant_bulletin(title, url) is relevant
+
+
+def test_a_newer_market_assessment_report_is_not_a_bulletin_and_does_not_break_the_source(monkeypatch):
+    ledger = Ledger(monkeypatch)
+    seen = []
+    result = importing(http=serving([*COLLECTION, REPORT], seen=seen), clock=Clock(T1, T2, T3))
+    assert result["documents_discovered"] == 3 and REPORT["url"] not in seen  # never downloaded
+    assert ledger.events[0] == check(SourceCheckState.SUCCESS, T1, JAN_2026)
+
+
+def test_a_redesigned_bulletin_named_only_by_its_range_is_still_detected(monkeypatch):
+    ledger = Ledger(monkeypatch)
+    with pytest.raises(UnsupportedLayoutError):
+        importing(http=serving([*COLLECTION, RANGE_NAMED_REDESIGN]), clock=Clock(T1))
+    assert ledger.events == [check(SourceCheckState.ERROR, T1, code="source.unsupported_layout")]
+
+
+# ---------------------------------------------------------------------------------------- 3. duplicate media metadata
+NEUTRAL_URL = f"{UPLOADS}/2026/05/Doc-0521.pdf"  # a file name that is not itself relevant
+NEUTRAL = bulletin(NEUTRAL_URL, APR["date"], APR["text"])
+
+
+def both_orders(a, b):
+    return [{"market bulletin": a, "market": b}, {"market bulletin": b, "market": a}]
+
+
+@pytest.mark.parametrize("order", [0, 1], ids=["A-then-B", "B-then-A"])
+def test_conflicting_upload_dates_for_one_url_are_invalid_in_either_search_order(monkeypatch, order):
+    later = {**item(APR), "date": "2026-06-01T10:00:00"}
+    ledger = Ledger(monkeypatch)
+    with pytest.raises(AgricultureSourceError, match="conflicting upload dates"):
+        importing(http=serving([MAR, APR], by_search=both_orders([item(MAR), item(APR)], [item(MAR), later])[order]),
+                  clock=Clock(T1))
+    assert ledger.events == [check(SourceCheckState.ERROR, T1, code="source.invalid_response")]
+
+
+def test_a_same_day_different_time_is_also_conflicting_chronology():
+    other = {**item(APR), "date": "2026-05-21T15:00:00"}
+    with pytest.raises(AgricultureSourceError, match="conflicting upload dates"):
+        run(moa_agriculture.discover_bulletins(serving([APR], by_search={"market bulletin": [item(APR)], "market": [other]})))
+
+
+def test_identical_duplicates_across_searches_collapse():
+    found = run(moa_agriculture.discover_bulletins(serving([APR], by_search={"market bulletin": [item(APR)],
+                                                                               "market": [item(APR)]})))
+    assert [(b.source_url, b.publication_date) for b in found] == [(APR_URL, date(2026, 5, 21))]
+
+
+def test_relevance_only_metadata_differences_resolve_identically_in_either_order():
+    relevant = {**item(NEUTRAL), "title": {"rendered": "Market Information Bulletin"}}
+    irrelevant = {**item(NEUTRAL), "title": {"rendered": "Scanned document"}}
+    results = [run(moa_agriculture.discover_bulletins(serving([NEUTRAL], by_search=searches)))
+               for searches in both_orders([relevant], [irrelevant])]
+    assert results[0] == results[1] == [moa_agriculture.Bulletin(NEUTRAL_URL, date(2026, 5, 21), "Market Information Bulletin")]
+
+
+def test_two_relevant_titles_pick_the_same_title_in_either_order():
+    a = {**item(NEUTRAL), "title": {"rendered": "Market Bulletin B"}}
+    b = {**item(NEUTRAL), "title": {"rendered": "Market Bulletin A"}}
+    results = [run(moa_agriculture.discover_bulletins(serving([NEUTRAL], by_search=s))) for s in both_orders([a], [b])]
+    assert results[0] == results[1] and results[0][0].title == "Market Bulletin A"
+
+
+# ------------------------------------------------------------------------------------- 4. source-controlled exceptions
+def test_a_5000_digit_json_integer_is_a_bounded_source_error():
+    with pytest.raises(AgricultureSourceError, match="^Ministry media API returned invalid JSON$") as raised:
+        discover(listing_body=b"[" + b"9" * 5000 + b"]")
+    assert type(raised.value) is AgricultureSourceError
+
+
+def test_month_iteration_stops_at_its_final_month_even_in_december_9999():
+    months = moa_agriculture._month_starts(date(9999, 3, 1), date(9999, 12, 31))
+    assert len(months) == 10 and months[-1] == date(9999, 12, 1)
+    assert moa_agriculture._month_starts(date(2025, 12, 1), date(2026, 1, 31)) == [date(2025, 12, 1), date(2026, 1, 1)]
+    rows = parse(layout_b(9999, 3))  # the parser has no clock: it parses; the importer rejects it as future
+    assert max(r.period_end for r in rows) == date(9999, 12, 31)
+
+
+def test_an_enormous_reporting_span_fails_before_building_months():
+    text = LAYOUT_B.replace("30th April 2025", "1st January 0001").replace("31st January 2026", "31st December 9999")
+    with pytest.raises(AgricultureSourceError, match="ten calendar months"):
+        parse(text)
+
+
+def test_a_year_9999_bulletin_is_a_bounded_invalid_response(monkeypatch):
+    ledger = Ledger(monkeypatch)
+    far = bulletin(f"{UPLOADS}/2026/05/Market-Bulletin-9999.pdf", "2026-05-22T10:00:00", layout_b(9999, 3))
+    with pytest.raises(AgricultureSourceError) as raised:
+        importing(http=serving([*COLLECTION, far]), clock=Clock(T1))
+    assert type(raised.value) is AgricultureSourceError
+    assert ledger.events == [check(SourceCheckState.ERROR, T1, code="source.invalid_response")]
+
+
+# ------------------------------------------------------------------------------------ 5. URL authority and redirects
+@pytest.mark.parametrize("url", [
+    "https://www.agriculture.gov.zm:443/wp-content/uploads/2026/05/a.pdf",
+    "https://www.agriculture.gov.zm:8443/wp-content/uploads/2026/05/a.pdf",
+    "https://www.agriculture.gov.zm:abc/wp-content/uploads/2026/05/a.pdf",
+    "https://www.agriculture.gov.zm:/wp-content/uploads/2026/05/a.pdf",
+    "https://www.agriculture.gov.zm:99999/wp-content/uploads/2026/05/a.pdf",
+    "https://user@www.agriculture.gov.zm/wp-content/uploads/2026/05/a.pdf",
+    "https://user:pw@www.agriculture.gov.zm/wp-content/uploads/2026/05/a.pdf",
+    "https://evil.example@www.agriculture.gov.zm/wp-content/uploads/2026/05/a.pdf",
+    "https://www.agriculture.gov.zm@evil.example/wp-content/uploads/2026/05/a.pdf",
+    "https://www.agriculture.gov.zm.evil.example/wp-content/uploads/2026/05/a.pdf",
+    "https://www.agriculture.gov.zm./wp-content/uploads/2026/05/a.pdf",
+    "https://sub.agriculture.gov.zm/wp-content/uploads/2026/05/a.pdf",
+])
+def test_only_an_exact_official_authority_is_accepted(url):
+    assert moa_agriculture._official_pdf(url) is False
+    listing = [{"source_url": url, "mime_type": "application/pdf", "title": {"rendered": "Market Bulletin"}, "date": APR["date"]}]
+    assert discover(listing=listing) == []  # skipped like any foreign URL; never fetched
+    assert moa_agriculture._official_pdf("https://WWW.Agriculture.gov.zm/wp-content/uploads/2026/05/a.pdf")
+
+
+def test_fetch_refuses_a_non_official_authority_without_any_request():
+    seen = []
+    bad = moa_agriculture.Bulletin("https://www.agriculture.gov.zm:8443/wp-content/uploads/a.pdf", date(2026, 5, 21), "x")
+    with pytest.raises(AgricultureSourceError, match="Refusing non-Ministry PDF URL"):
+        run(moa_agriculture.fetch_pdf(serving(seen=seen), bad))
+    assert seen == []
+
+
+def redirect_to(location):
+    return lambda request: httpx.Response(302, headers={"location": location})
+
+
+@pytest.mark.parametrize("where", ["media", "download"])
+@pytest.mark.parametrize("location", ["https://evil.example/x.pdf", f"{UPLOADS}/2026/05/other-Market-Bulletin.pdf"],
+                         ids=["foreign", "official"])
+def test_redirects_are_never_followed_even_by_a_redirect_following_client(monkeypatch, where, location):
+    seen = []
+    http = serving(seen=seen, follow_redirects=True, **{where: redirect_to(location)})
+    ledger = Ledger(monkeypatch)
+    with pytest.raises(httpx.HTTPStatusError):
+        importing(http=http, clock=Clock(T1))
+    assert location not in seen and not [u for u in seen if "evil" in u]
+    assert ledger.events == [check(SourceCheckState.ERROR, T1, code="source.http_error")]
+
+
+def test_a_non_official_media_url_setting_is_refused_before_any_request(monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setattr(moa_agriculture, "get_settings", lambda: SimpleNamespace(moa_media_url="https://evil.example/wp-json/x"))
+    seen = []
+    ledger = Ledger(monkeypatch)
+    with pytest.raises(RuntimeError, match="MOA_MEDIA_URL"):
+        importing(http=serving(seen=seen), clock=Clock())
+    assert seen == [] and ledger.events == []  # configuration, not source evidence
+
+
+# -------------------------------------------------------------------------------------------- 6. future observations
+CURRENT_MONTH = bulletin(f"{UPLOADS}/2026/11/February-2026-to-November-2026.pdf", "2026-11-10T09:00:00", layout_b(2026, 2))
+FUTURE_MONTH = bulletin(f"{UPLOADS}/2026/11/March-2026-to-December-2026.pdf", "2026-11-11T09:00:00", layout_b(2026, 3))
+
+
+def test_an_observation_in_the_current_month_is_accepted(monkeypatch):
+    ledger = Ledger(monkeypatch)
+    importing(http=serving([*COLLECTION, CURRENT_MONTH]), clock=Clock(T1, T2, T3))  # NOW is 2026-11-13
+    assert ledger.events[0] == check(SourceCheckState.SUCCESS, T1, Observation(ObservationId.month(2026, 11)))
+
+
+def test_a_future_observation_outside_the_requested_range_is_an_invalid_response(monkeypatch):
+    ledger = Ledger(monkeypatch)
+    with pytest.raises(AgricultureSourceError, match="future observation period"):
+        importing(*APR_TO_JUN, http=serving([*COLLECTION, FUTURE_MONTH]), clock=Clock(T1))  # Apr-Jun 2025 requested
+    assert ledger.events == [check(SourceCheckState.ERROR, T1, code="source.invalid_response")]
+
+
+@pytest.mark.parametrize("now,first_month,ok", [
+    (datetime(2026, 12, 31, 23, 59, 59, tzinfo=UTC), (2026, 3), True),   # Dec 2026 on Dec 31: current
+    (datetime(2026, 12, 31, 23, 59, 59, tzinfo=UTC), (2026, 4), False),  # Jan 2027 on Dec 31: future
+    (datetime(2027, 1, 1, 0, 0, 0, tzinfo=UTC), (2026, 4), True),        # Jan 2027 on Jan 1: current
+    (datetime(2026, 11, 30, 23, 59, 59, tzinfo=UTC), (2026, 3), False),  # Dec 2026 on Nov 30: future
+], ids=["dec31-dec", "dec31-jan", "jan1-jan", "nov30-dec"])
+def test_the_future_boundary_is_the_current_utc_calendar_month(monkeypatch, now, first_month, ok):
+    edge = bulletin(f"{UPLOADS}/2026/11/Market-Bulletin-Edge.pdf", "2026-11-12T09:00:00", layout_b(*first_month))
+    ledger = Ledger(monkeypatch)
+    http = serving([*COLLECTION, edge])
+    if ok:
+        importing(http=http, now=now, clock=Clock(T1, T2, T3))
+        assert ledger.events[0][3].state is SourceCheckState.SUCCESS
+    else:
+        with pytest.raises(AgricultureSourceError, match="future"):
+            importing(http=http, now=now, clock=Clock(T1))
+        assert ledger.events == [check(SourceCheckState.ERROR, T1, code="source.invalid_response")]
+
+
+# ------------------------------------------------------------------------------------------- dry runs of every new failure
+REMEDIATION_FAILURES = {
+    **PAGINATION_FAILURES,
+    "conflicting-upload-dates": lambda: serving([MAR, APR], by_search={"market bulletin": [item(MAR), item(APR)], "market": [
+        item(MAR), {**item(APR), "date": "2026-06-01T10:00:00"}]}),
+    "future-observation": lambda: serving([*COLLECTION, FUTURE_MONTH]),
+    "year-9999": lambda: serving([*COLLECTION, bulletin(f"{UPLOADS}/x/Market-Bulletin-9999.pdf", "2026-05-22T10:00:00",
+                                                        layout_b(9999, 3))]),
+    "range-named-redesign": lambda: serving([*COLLECTION, RANGE_NAMED_REDESIGN]),
+    "redirect": lambda: serving(follow_redirects=True, download=redirect_to("https://evil.example/x.pdf")),
+}
+
+
+@pytest.mark.parametrize("name", list(REMEDIATION_FAILURES))
+def test_a_dry_run_of_each_remediation_failure_touches_no_database(monkeypatch, name):
+    forbid_database(monkeypatch)
+    with pytest.raises((AgricultureSourceError, httpx.HTTPError)):
+        importing(http=REMEDIATION_FAILURES[name](), dry_run=True)
