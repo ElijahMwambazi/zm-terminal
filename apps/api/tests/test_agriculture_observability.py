@@ -944,10 +944,22 @@ def test_fetch_refuses_a_non_official_authority_without_any_request():
     assert seen == []
 
 
-# Characters a JSON listing can carry ("\\u0000", "\\ud800") that pass urlparse() but break httpx at fetch time.
-UNFETCHABLE = {"nul": "\x00", "lone-surrogate": "\ud800", "del": "\x7f", "tab": "\t"}
+# Characters a JSON listing can carry ("\\u0000", "\\ud800", ...) that urlparse() accepts but the importer must not send.
 DECODED = {"nul": "\x00", "lone-surrogate": "\ud800"}  # the two the review reproduced through JSON decoding
+UNSAFE_CHARS = {**DECODED, "del": "\x7f", "tab": "\t", "c1": "\x85", "space": " ", "non-ascii": "\u00e9"}
+UNFETCHABLE = UNSAFE_CHARS
 MALFORMED_MARK = "Malformed"
+# Where the damage sits in an otherwise official upload URL; {c} is the character. The title stays independently relevant.
+POSITIONS = {
+    "filename": "/wp-content/uploads/2026/06/Market-Bulletin-{c}June-Malformed.pdf",
+    "after-extension": "/wp-content/uploads/2026/06/Market-Bulletin-June-Malformed.pdf{c}",
+    "inside-extension": "/wp-content/uploads/2026/06/Market-Bulletin-June-Malformed.p{c}df",
+    "upload-prefix": "/wp-con{c}tent/uploads/2026/06/Market-Bulletin-June-Malformed.pdf",
+    "uploads-segment-end": "/wp-content/uploads{c}/2026/06/Market-Bulletin-June-Malformed.pdf",
+    "year-directory": "/wp-content/uploads/20{c}26/06/Market-Bulletin-June-Malformed.pdf",
+    "query": "/wp-content/uploads/2026/06/Market-Bulletin-June-Malformed.pdf?v={c}",
+}
+RELEVANT_TITLE = "Ministry Market Information Bulletin June 2026"
 
 
 def json_media(items, by_search=None):
@@ -960,26 +972,47 @@ def json_media(items, by_search=None):
     return respond
 
 
-def unfetchable(char, when="2026-06-30T09:00:00", *, title="Ministry Market Information Bulletin June 2026",
-                name="Market-Bulletin", host="www.agriculture.gov.zm"):
-    """An otherwise official upload PDF whose path holds `char`; by default relevant and newer than APR."""
-    return {"source_url": f"https://{host}/wp-content/uploads/2026/06/{name}-{MALFORMED_MARK}{char}June.pdf",
-            "mime_type": "application/pdf", "title": {"rendered": title}, "date": when}
+def media_item(path, when="2026-06-30T09:00:00", *, title=RELEVANT_TITLE, host="www.agriculture.gov.zm"):
+    return {"source_url": f"https://{host}{path}", "mime_type": "application/pdf", "title": {"rendered": title}, "date": when}
+
+
+def unfetchable(char, when="2026-06-30T09:00:00", *, position="filename", title=RELEVANT_TITLE, host="www.agriculture.gov.zm"):
+    """An official upload PDF damaged by `char` at `position`; by default relevant (by title alone) and newer than APR."""
+    return media_item(POSITIONS[position].format(c=char), when, title=title, host=host)
 
 
 def malformed_requested(seen):
     return [u for u in seen if MALFORMED_MARK in u]
 
 
-@pytest.mark.parametrize("char", UNFETCHABLE.values(), ids=UNFETCHABLE.keys())
-def test_a_url_the_fetch_parser_rejects_is_not_official_and_is_never_requested(char):
-    url = unfetchable(char)["source_url"]
-    assert moa_agriculture._official_authority(url) and not moa_agriculture._fetchable(url)
+def valid_items():
+    return [item(b) for b in COLLECTION]
+
+
+@pytest.mark.parametrize("position", POSITIONS)
+@pytest.mark.parametrize("char", UNSAFE_CHARS.values(), ids=UNSAFE_CHARS.keys())
+def test_a_damaged_official_url_is_unsafe_and_never_requested(char, position):
+    url = unfetchable(char, position=position)["source_url"]
+    assert moa_agriculture._official_authority(url) and moa_agriculture._classify_url(url) == moa_agriculture.UNSAFE
     assert moa_agriculture._official_url(url) is False and moa_agriculture._official_pdf(url) is False
     seen = []
     with pytest.raises(AgricultureSourceError, match="Refusing non-Ministry PDF URL"):
         run(moa_agriculture.fetch_pdf(serving(seen=seen), moa_agriculture.Bulletin(url, date(2026, 6, 1), "x")))
     assert seen == []
+
+
+@pytest.mark.parametrize("path", [
+    "/wp-content/uploads/2026/06/Market-Bulletin-June-Malformed%2Epdf",    # requested as .pdf, literally not
+    "/wp-content/uploads/2026/06/Market-Bulletin-June-Malformed.p%64f",
+    "/wp-content%2Fuploads/2026/06/Market-Bulletin-June-Malformed.pdf",   # requested inside uploads, literally not
+    "/wp-content/uploads/../../Market-Bulletin-June-Malformed.pdf",       # literally inside uploads, requested outside
+    "/wp-content/uploads/2026/06/Market-Bulletin-June-Malformed%zz.pdf",  # a bare "%"
+], ids=["escaped-dot", "escaped-letter", "escaped-slash", "dot-segments", "bare-percent"])
+def test_an_ambiguous_upload_scope_is_unsafe_not_out_of_scope(monkeypatch, path):
+    assert moa_agriculture._classify_url(media_item(path)["source_url"]) == moa_agriculture.UNSAFE
+    seen = []
+    assert_unfetchable_relevant_failure(monkeypatch, serving(seen=seen, media=json_media([*valid_items(), media_item(path)])),
+                                        seen)
 
 
 WHEN = {"newer": "2026-06-30T09:00:00", "older": "2024-01-10T09:00:00", "same-date": APR["date"]}
@@ -992,21 +1025,39 @@ def assert_unfetchable_relevant_failure(monkeypatch, http, seen):
     assert not isinstance(raised.value, UnsupportedLayoutError)
     assert ledger.events == [check(SourceCheckState.ERROR, T1, code="source.invalid_response")]  # one ERROR, nothing else
     assert ledger.saved == [] and malformed_requested(seen) == []
+    assert not [u for u in seen if "wp-content/uploads" in u]  # discovery fails before any PDF download
+
+
+@pytest.mark.parametrize("position", POSITIONS)
+@pytest.mark.parametrize("char", DECODED.values(), ids=DECODED.keys())
+def test_a_relevant_damaged_official_pdf_beside_valid_evidence_fails_wherever_the_damage_is(monkeypatch, char, position):
+    seen = []
+    items = [*valid_items(), unfetchable(char, position=position)]
+    assert_unfetchable_relevant_failure(monkeypatch, serving(seen=seen, media=json_media(items)), seen)
+
+
+@pytest.mark.parametrize("position", ["filename", "after-extension", "upload-prefix"])
+@pytest.mark.parametrize("char", [c for k, c in UNSAFE_CHARS.items() if k not in DECODED],
+                         ids=[k for k in UNSAFE_CHARS if k not in DECODED])
+def test_other_unsafe_characters_in_a_relevant_official_pdf_fail_the_collection(monkeypatch, char, position):
+    seen = []
+    items = [*valid_items(), unfetchable(char, position=position)]
+    assert_unfetchable_relevant_failure(monkeypatch, serving(seen=seen, media=json_media(items)), seen)
 
 
 @pytest.mark.parametrize("when", WHEN.values(), ids=WHEN.keys())
+@pytest.mark.parametrize("position", ["filename", "after-extension"])
 @pytest.mark.parametrize("char", DECODED.values(), ids=DECODED.keys())
-def test_a_relevant_malformed_official_bulletin_beside_valid_evidence_fails_the_collection(monkeypatch, char, when):
+def test_the_failure_does_not_depend_on_upload_order(monkeypatch, char, position, when):
     seen = []
-    items = [*(item(b) for b in COLLECTION), unfetchable(char, when)]
+    items = [*valid_items(), unfetchable(char, when, position=position)]
     assert_unfetchable_relevant_failure(monkeypatch, serving(seen=seen, media=json_media(items)), seen)
-    assert not [u for u in seen if "wp-content" in u]  # discovery fails before any PDF download
 
 
 @pytest.mark.parametrize("placement", ["first", "last", "bulletin-search-only", "market-search-only"])
 @pytest.mark.parametrize("char", DECODED.values(), ids=DECODED.keys())
 def test_the_failure_is_independent_of_candidate_and_search_order(monkeypatch, char, placement):
-    valid, bad = [item(b) for b in COLLECTION], unfetchable(char)
+    valid, bad = valid_items(), unfetchable(char, position="after-extension")
     listings = {
         "first": {"market bulletin": [bad, *valid], "market": [bad, *valid]},
         "last": {"market bulletin": [*valid, bad], "market": [*valid, bad]},
@@ -1024,31 +1075,45 @@ def test_an_unfetchable_relevant_bulletin_is_reported_ahead_of_conflicting_dates
         assert_unfetchable_relevant_failure(monkeypatch, serving(seen=seen, media=json_media([item(APR), *items])), seen)
 
 
+@pytest.mark.parametrize("position", POSITIONS)
 @pytest.mark.parametrize("char", DECODED.values(), ids=DECODED.keys())
-def test_a_listing_of_only_relevant_malformed_urls_records_an_invalid_response(monkeypatch, char):
+def test_a_collection_of_only_relevant_damaged_pdfs_records_an_invalid_response(monkeypatch, char, position):
     seen = []
-    assert_unfetchable_relevant_failure(monkeypatch, serving(seen=seen, media=json_media([unfetchable(char)])), seen)
+    http = serving(seen=seen, media=json_media([unfetchable(char, position=position)]))
+    assert_unfetchable_relevant_failure(monkeypatch, http, seen)
 
 
-@pytest.mark.parametrize("char", DECODED.values(), ids=DECODED.keys())
-def test_an_unrelated_malformed_document_beside_valid_evidence_is_ignored(monkeypatch, char):
-    unrelated = unfetchable(char, title="Annual Procurement Plan", name="Procurement-Plan")
+def assert_success_ignoring(monkeypatch, extra, *, never=MALFORMED_MARK):
     seen = []
     ledger = Ledger(monkeypatch)
-    importing(http=serving(seen=seen, media=json_media([*(item(b) for b in COLLECTION), unrelated])), clock=Clock(T1, T2, T3))
+    importing(http=serving(seen=seen, media=json_media([*valid_items(), extra])), clock=Clock(T1, T2, T3))
     assert ledger.names() == ["check", "attempt", "save", "finish"]
     assert ledger.events[0] == check(SourceCheckState.SUCCESS, T1, Observation(ObservationId.month(2026, 1)))
-    assert malformed_requested(seen) == []
+    assert not [u for u in seen if never in u]
+
+
+@pytest.mark.parametrize("position", POSITIONS)
+@pytest.mark.parametrize("char", DECODED.values(), ids=DECODED.keys())
+def test_an_unrelated_damaged_document_beside_valid_evidence_is_ignored(monkeypatch, char, position):
+    path = POSITIONS[position].format(c=char).replace("Market-Bulletin-", "Procurement-Plan-")
+    assert_success_ignoring(monkeypatch, media_item(path, title="Annual Procurement Plan"))
 
 
 @pytest.mark.parametrize("char", ["", *DECODED.values()], ids=["well-formed", *DECODED.keys()])
-def test_a_foreign_bulletin_beside_valid_evidence_is_excluded(monkeypatch, char):
-    foreign = unfetchable(char, host="evil.example")
-    seen = []
-    ledger = Ledger(monkeypatch)
-    importing(http=serving(seen=seen, media=json_media([*(item(b) for b in COLLECTION), foreign])), clock=Clock(T1, T2, T3))
-    assert ledger.events[0] == check(SourceCheckState.SUCCESS, T1, Observation(ObservationId.month(2026, 1)))
-    assert not [u for u in seen if "evil" in u]
+@pytest.mark.parametrize("position", ["filename", "after-extension", "upload-prefix"])
+def test_a_foreign_bulletin_beside_valid_evidence_is_excluded(monkeypatch, char, position):
+    assert_success_ignoring(monkeypatch, unfetchable(char, position=position, host="evil.example"), never="evil")
+
+
+@pytest.mark.parametrize("path", [
+    "/files/Market-Bulletin-June-Malformed.pdf",
+    "/wp-content/uploads/2026/06/Market-Bulletin-June-Malformed.docx",
+    "/wp-content/uploads/2026/06/Market-Bulletin-June-Malformed.pdf.html",
+    "/wp-content/upload/2026/06/Market-Bulletin-June-Malformed.pdf",
+], ids=["other-directory", "other-extension", "suffix-after-extension", "near-miss-prefix"])
+def test_a_well_formed_relevant_official_url_out_of_upload_scope_is_excluded(monkeypatch, path):
+    assert moa_agriculture._classify_url(media_item(path)["source_url"]) == moa_agriculture.OUT_OF_SCOPE
+    assert_success_ignoring(monkeypatch, media_item(path))
 
 
 def redirect_to(location):
@@ -1156,6 +1221,9 @@ REMEDIATION_FAILURES = {
     "unfetchable-nul-beside-valid": lambda: serving(media=json_media([*(item(b) for b in COLLECTION), unfetchable("\x00")])),
     "unfetchable-surrogate-beside-valid-older": lambda: serving(media=json_media([
         *(item(b) for b in COLLECTION), unfetchable("\ud800", WHEN["older"])])),
+    **{f"unfetchable-{k}-{position}-beside-valid": (lambda c=c, position=position: serving(media=json_media([
+        *(item(b) for b in COLLECTION), unfetchable(c, position=position)])))
+       for k, c in DECODED.items() for position in POSITIONS if position != "filename"},
 }
 
 

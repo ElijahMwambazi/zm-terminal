@@ -202,7 +202,10 @@ def test_dry_run_leaves_the_ledger_and_agriculture_untouched(env):
 @pytest.mark.parametrize("name", ["premature-termination", "repeated-page", "total-changes-between-pages",
                                   "excessive-pagination", "json-int-limit", "conflicting-upload-dates", "future-observation",
                                   "year-9999", "unfetchable-nul-only", "unfetchable-surrogate-only",
-                                  "unfetchable-nul-beside-valid", "unfetchable-surrogate-beside-valid-older"])
+                                  "unfetchable-nul-beside-valid", "unfetchable-surrogate-beside-valid-older",
+                                  "unfetchable-nul-after-extension-beside-valid",
+                                  "unfetchable-lone-surrogate-inside-extension-beside-valid",
+                                  "unfetchable-nul-upload-prefix-beside-valid"])
 def test_remediated_source_failures_record_one_invalid_response_and_mutate_nothing(env, name):
     importing(env, events=(at(0, 1), at(0, 2), at(0, 3)))  # an earlier good import: rows that must stay untouched
     before = agriculture_rows(env)

@@ -92,19 +92,45 @@ def _official_authority(url: object) -> bool:
     return parsed.scheme == "https" and parsed.netloc.lower() in ALLOWED_HOSTS and host in ALLOWED_HOSTS
 
 
-def _uploads_pdf_path(url: str) -> bool:
-    path = urlparse(url).path.lower()
-    return path.startswith("/wp-content/uploads/") and path.endswith(".pdf")
+# RFC 3986 characters only, every "%" starting a valid escape. Anything else (controls, DEL, space, C1, non-ASCII, a lone
+# surrogate, a bare "%") is a source-controlled URL the importer will not send or reinterpret: it is never repaired.
+_URL_SYNTAX = re.compile(r"(?:[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=]|%[0-9A-Fa-f]{2})*")
 
 
 def _fetchable(url: str) -> bool:
-    """httpx, the parser that fetches the URL, must accept it and agree on the official authority. A JSON-decoded control
-    character (`\\u0000`) raises httpx.InvalidURL and a lone surrogate (`\\ud800`) UnicodeEncodeError there."""
+    """Strict RFC 3986 syntax, and httpx, the parser that fetches the URL, must accept it and agree on the official
+    authority. A JSON-decoded control character (`\\u0000`) raises httpx.InvalidURL and a lone surrogate (`\\ud800`)
+    UnicodeEncodeError there; the syntax check rejects them (and other unsafe characters httpx would silently encode) first."""
+    if not _URL_SYNTAX.fullmatch(url):
+        return False
     try:
         fetched = httpx.URL(url)
     except (httpx.InvalidURL, UnicodeEncodeError):
         return False
     return fetched.scheme == "https" and fetched.host in ALLOWED_HOSTS and fetched.port is None and not fetched.userinfo
+
+
+def _in_upload_scope(path: str) -> bool:
+    path = path.lower()
+    return path.startswith("/wp-content/uploads/") and path.endswith(".pdf")
+
+
+# How discovery and fetch_pdf classify a source URL (the path is never inspected before authority and safety are settled).
+FOREIGN, UNSAFE, OUT_OF_SCOPE, UPLOAD_PDF = "foreign", "unsafe", "out_of_scope", "upload_pdf"
+
+
+def _classify_url(url: object) -> str:
+    """FOREIGN: not an exact official Ministry authority. UNSAFE: official authority, but the URL cannot be fetched safely, or
+    its literal path and the path httpx would actually request (escapes decoded, dot segments removed) disagree about the
+    upload-PDF scope. OUT_OF_SCOPE: safe, and both views agree it is not an upload PDF. UPLOAD_PDF: safe, and both agree it is."""
+    if not _official_authority(url):
+        return FOREIGN
+    if not _fetchable(url):
+        return UNSAFE
+    literal, requested = _in_upload_scope(urlparse(url).path), _in_upload_scope(httpx.URL(url).path)
+    if literal != requested:
+        return UNSAFE
+    return UPLOAD_PDF if literal else OUT_OF_SCOPE
 
 
 def _official_url(url: object) -> bool:
@@ -113,7 +139,7 @@ def _official_url(url: object) -> bool:
 
 
 def _official_pdf(url: object) -> bool:
-    return _official_url(url) and _uploads_pdf_path(url)
+    return _classify_url(url) == UPLOAD_PDF
 
 
 # WordPress REST `date`: local site time, "YYYY-MM-DDTHH:MM:SS". Only the calendar date is claimed (never an instant), but the
@@ -216,10 +242,14 @@ async def _search_all(client: httpx.AsyncClient, media_url: str, term: str) -> l
 async def discover_bulletins(client: httpx.AsyncClient) -> list[Bulletin]:
     """Read both media searches completely and return the unique relevant official PDFs.
 
-    Classification is in three separate steps. A PDF upload whose authority is not an official Ministry host (or not under
-    /wp-content/uploads/) is excluded outright. Among official upload PDFs, relevance is decided from title and file name.
-    A relevant official candidate whose URL cannot be fetched safely (httpx rejects it) cannot be evaluated and may hide newer
-    or conflicting evidence, so it fails the collection (AgricultureSourceError, never requested); an unrelated one is ignored.
+    Classification order, so that a relevant official PDF never disappears because its URL path is damaged:
+
+    1. MIME: only `application/pdf` media items are PDF candidates.
+    2. Authority (path syntax not consulted): a URL that is not an exact official Ministry authority is excluded.
+    3. Relevance from title and file name (grouped by URL across both searches); an unrelated document is ignored.
+    4. Safety, for relevant candidates only: an UNSAFE URL (not fetchable, or ambiguous upload scope) fails the collection
+       (AgricultureSourceError, never requested), checked over every relevant candidate before anything else is decided.
+    5. Scope: a safe, structurally valid URL outside /wp-content/uploads/*.pdf is excluded; only upload PDFs remain.
 
     Entries are grouped by URL across both searches before any decision, so the result never depends on search or listing
     order: a URL is relevant if any of its entries is relevant (its title is then the smallest relevant title), and every entry
@@ -231,7 +261,7 @@ async def discover_bulletins(client: httpx.AsyncClient) -> list[Bulletin]:
     for term in SEARCH_TERMS:
         for item in await _search_all(client, media_url, term):
             url = item.get("source_url")
-            if item.get("mime_type") != "application/pdf" or not _official_authority(url) or not _uploads_pdf_path(url):
+            if item.get("mime_type") != "application/pdf" or not _official_authority(url):
                 continue
             title_obj = item.get("title") if isinstance(item.get("title"), dict) else {}
             entries.setdefault(url, []).append((item.get("date"), unescape(str(title_obj.get("rendered") or ""))))
@@ -239,11 +269,13 @@ async def discover_bulletins(client: httpx.AsyncClient) -> list[Bulletin]:
     for url, seen in entries.items():
         titles = sorted({title for _, title in seen if _relevant_bulletin(title, url)})
         if titles:
-            relevant[url] = (seen, titles[0])
-    if any(not _fetchable(url) for url in relevant):  # checked over all candidates first: order-independent outcome
+            relevant[url] = (seen, titles[0], _classify_url(url))
+    if any(kind == UNSAFE for _, _, kind in relevant.values()):  # over all candidates first: order-independent outcome
         raise AgricultureSourceError("Ministry media API lists a relevant bulletin whose URL cannot be fetched safely")
     found = []
-    for url, (seen, title) in relevant.items():
+    for url, (seen, title, kind) in relevant.items():
+        if kind != UPLOAD_PDF:  # OUT_OF_SCOPE: a well-formed official URL that is not an upload PDF
+            continue
         uploaded = {_media_datetime(when) for when, _ in seen}
         if len(uploaded) != 1:
             raise AgricultureSourceError("Ministry media API lists one bulletin with conflicting upload dates")
