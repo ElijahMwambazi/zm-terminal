@@ -946,18 +946,35 @@ def test_fetch_refuses_a_non_official_authority_without_any_request():
 
 # Characters a JSON listing can carry ("\\u0000", "\\ud800") that pass urlparse() but break httpx at fetch time.
 UNFETCHABLE = {"nul": "\x00", "lone-surrogate": "\ud800", "del": "\x7f", "tab": "\t"}
+DECODED = {"nul": "\x00", "lone-surrogate": "\ud800"}  # the two the review reproduced through JSON decoding
+MALFORMED_MARK = "Malformed"
 
 
-def json_media(items):
-    """The media API answering with real JSON bytes (ensure_ascii escapes), so the URLs are produced by actual JSON decoding."""
-    items = with_ids(items)
-    return lambda request: httpx.Response(200, content=json.dumps(items).encode("ascii"), headers={
-        "content-type": "application/json", "X-WP-Total": str(len(items)), "X-WP-TotalPages": "1"})
+def json_media(items, by_search=None):
+    """The media API answering with real JSON bytes (ensure_ascii escapes), so the URLs are produced by actual JSON decoding.
+    `by_search` maps a search term to its own listing."""
+    def respond(request):
+        listing = with_ids(items if by_search is None else by_search[request.url.params["search"]])
+        return httpx.Response(200, content=json.dumps(listing).encode("ascii"), headers={
+            "content-type": "application/json", "X-WP-Total": str(len(listing)), "X-WP-TotalPages": "1"})
+    return respond
+
+
+def unfetchable(char, when="2026-06-30T09:00:00", *, title="Ministry Market Information Bulletin June 2026",
+                name="Market-Bulletin", host="www.agriculture.gov.zm"):
+    """An otherwise official upload PDF whose path holds `char`; by default relevant and newer than APR."""
+    return {"source_url": f"https://{host}/wp-content/uploads/2026/06/{name}-{MALFORMED_MARK}{char}June.pdf",
+            "mime_type": "application/pdf", "title": {"rendered": title}, "date": when}
+
+
+def malformed_requested(seen):
+    return [u for u in seen if MALFORMED_MARK in u]
 
 
 @pytest.mark.parametrize("char", UNFETCHABLE.values(), ids=UNFETCHABLE.keys())
 def test_a_url_the_fetch_parser_rejects_is_not_official_and_is_never_requested(char):
-    url = f"{UPLOADS}/2026/06/Market-Bulletin{char}June.pdf"
+    url = unfetchable(char)["source_url"]
+    assert moa_agriculture._official_authority(url) and not moa_agriculture._fetchable(url)
     assert moa_agriculture._official_url(url) is False and moa_agriculture._official_pdf(url) is False
     seen = []
     with pytest.raises(AgricultureSourceError, match="Refusing non-Ministry PDF URL"):
@@ -965,28 +982,73 @@ def test_a_url_the_fetch_parser_rejects_is_not_official_and_is_never_requested(c
     assert seen == []
 
 
-def unfetchable(char):
-    return {"source_url": f"{UPLOADS}/2026/06/Market-Bulletin{char}June.pdf", "mime_type": "application/pdf",
-            "title": {"rendered": "Market Information Bulletin"}, "date": "2026-06-30T09:00:00"}  # newer than APR
+WHEN = {"newer": "2026-06-30T09:00:00", "older": "2024-01-10T09:00:00", "same-date": APR["date"]}
 
 
-@pytest.mark.parametrize("char", UNFETCHABLE.values(), ids=UNFETCHABLE.keys())
-def test_a_json_decoded_unfetchable_url_is_skipped_like_a_foreign_one(monkeypatch, char):
-    bad = unfetchable(char)
+def assert_unfetchable_relevant_failure(monkeypatch, http, seen):
+    ledger = Ledger(monkeypatch)
+    with pytest.raises(AgricultureSourceError, match="cannot be fetched safely") as raised:
+        importing(http=http, clock=Clock(T1))
+    assert not isinstance(raised.value, UnsupportedLayoutError)
+    assert ledger.events == [check(SourceCheckState.ERROR, T1, code="source.invalid_response")]  # one ERROR, nothing else
+    assert ledger.saved == [] and malformed_requested(seen) == []
+
+
+@pytest.mark.parametrize("when", WHEN.values(), ids=WHEN.keys())
+@pytest.mark.parametrize("char", DECODED.values(), ids=DECODED.keys())
+def test_a_relevant_malformed_official_bulletin_beside_valid_evidence_fails_the_collection(monkeypatch, char, when):
+    seen = []
+    items = [*(item(b) for b in COLLECTION), unfetchable(char, when)]
+    assert_unfetchable_relevant_failure(monkeypatch, serving(seen=seen, media=json_media(items)), seen)
+    assert not [u for u in seen if "wp-content" in u]  # discovery fails before any PDF download
+
+
+@pytest.mark.parametrize("placement", ["first", "last", "bulletin-search-only", "market-search-only"])
+@pytest.mark.parametrize("char", DECODED.values(), ids=DECODED.keys())
+def test_the_failure_is_independent_of_candidate_and_search_order(monkeypatch, char, placement):
+    valid, bad = [item(b) for b in COLLECTION], unfetchable(char)
+    listings = {
+        "first": {"market bulletin": [bad, *valid], "market": [bad, *valid]},
+        "last": {"market bulletin": [*valid, bad], "market": [*valid, bad]},
+        "bulletin-search-only": {"market bulletin": [*valid, bad], "market": valid},
+        "market-search-only": {"market bulletin": valid, "market": [bad, *valid]},
+    }[placement]
+    seen = []
+    assert_unfetchable_relevant_failure(monkeypatch, serving(seen=seen, media=json_media([], by_search=listings)), seen)
+
+
+def test_an_unfetchable_relevant_bulletin_is_reported_ahead_of_conflicting_dates_whatever_the_order(monkeypatch):
+    conflicting = [item(MAR), {**item(MAR), "date": "2026-02-11T08:30:00"}]
+    for items in ([*conflicting, unfetchable("\x00")], [unfetchable("\x00"), *conflicting]):
+        seen = []
+        assert_unfetchable_relevant_failure(monkeypatch, serving(seen=seen, media=json_media([item(APR), *items])), seen)
+
+
+@pytest.mark.parametrize("char", DECODED.values(), ids=DECODED.keys())
+def test_a_listing_of_only_relevant_malformed_urls_records_an_invalid_response(monkeypatch, char):
+    seen = []
+    assert_unfetchable_relevant_failure(monkeypatch, serving(seen=seen, media=json_media([unfetchable(char)])), seen)
+
+
+@pytest.mark.parametrize("char", DECODED.values(), ids=DECODED.keys())
+def test_an_unrelated_malformed_document_beside_valid_evidence_is_ignored(monkeypatch, char):
+    unrelated = unfetchable(char, title="Annual Procurement Plan", name="Procurement-Plan")
     seen = []
     ledger = Ledger(monkeypatch)
-    importing(http=serving(seen=seen, media=json_media([*(item(b) for b in COLLECTION), bad])), clock=Clock(T1, T2, T3))
+    importing(http=serving(seen=seen, media=json_media([*(item(b) for b in COLLECTION), unrelated])), clock=Clock(T1, T2, T3))
     assert ledger.names() == ["check", "attempt", "save", "finish"]
-    assert ledger.events[0][3].state is SourceCheckState.SUCCESS
-    assert not [u for u in seen if "June" in u]
+    assert ledger.events[0] == check(SourceCheckState.SUCCESS, T1, Observation(ObservationId.month(2026, 1)))
+    assert malformed_requested(seen) == []
 
 
-@pytest.mark.parametrize("char", UNFETCHABLE.values(), ids=UNFETCHABLE.keys())
-def test_a_listing_of_only_unfetchable_urls_records_an_invalid_response(monkeypatch, char):
+@pytest.mark.parametrize("char", ["", *DECODED.values()], ids=["well-formed", *DECODED.keys()])
+def test_a_foreign_bulletin_beside_valid_evidence_is_excluded(monkeypatch, char):
+    foreign = unfetchable(char, host="evil.example")
+    seen = []
     ledger = Ledger(monkeypatch)
-    with pytest.raises(AgricultureSourceError):
-        importing(http=serving(media=json_media([unfetchable(char)])), clock=Clock(T1))
-    assert ledger.events == [check(SourceCheckState.ERROR, T1, code="source.invalid_response")]
+    importing(http=serving(seen=seen, media=json_media([*(item(b) for b in COLLECTION), foreign])), clock=Clock(T1, T2, T3))
+    assert ledger.events[0] == check(SourceCheckState.SUCCESS, T1, Observation(ObservationId.month(2026, 1)))
+    assert not [u for u in seen if "evil" in u]
 
 
 def redirect_to(location):
@@ -1091,6 +1153,9 @@ REMEDIATION_FAILURES = {
     "redirect": lambda: serving(follow_redirects=True, download=redirect_to("https://evil.example/x.pdf")),
     "unfetchable-nul-only": lambda: serving(media=json_media([unfetchable("\x00")])),
     "unfetchable-surrogate-only": lambda: serving(media=json_media([unfetchable("\ud800")])),
+    "unfetchable-nul-beside-valid": lambda: serving(media=json_media([*(item(b) for b in COLLECTION), unfetchable("\x00")])),
+    "unfetchable-surrogate-beside-valid-older": lambda: serving(media=json_media([
+        *(item(b) for b in COLLECTION), unfetchable("\ud800", WHEN["older"])])),
 }
 
 

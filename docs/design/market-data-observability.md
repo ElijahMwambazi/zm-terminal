@@ -737,13 +737,24 @@ search or listing order:
   inconsistent chronology: `source.invalid_response`, before any download or reconciliation;
 - identical duplicates collapse.
 
-**Official URLs and redirects.** A URL is official only with scheme `https` and an authority that is exactly
-`www.agriculture.gov.zm` or `agriculture.gov.zm` (case-insensitive): no userinfo, no port (not even `:443`), no malformed port,
-no other host. The URL must also parse with httpx, the parser that fetches it: a JSON listing can decode to a control character
-(`\u0000`, DEL, tab) or a lone surrogate (`\ud800`) that `urlparse()` accepts but httpx rejects (`InvalidURL` /
-`UnicodeEncodeError`), which would otherwise escape at fetch time without a source check. PDFs additionally need
-`/wp-content/uploads/` and `.pdf`. Others are skipped in discovery and refused by
-`fetch_pdf` before any request. A non-official `MOA_MEDIA_URL` setting is a configuration error (`RuntimeError`) raised before
+**Official URLs, fetchability and redirects.** Discovery classifies each PDF upload in three separate steps:
+
+1. **Authority.** A URL points at the Ministry only with scheme `https` and an authority that is exactly `www.agriculture.gov.zm`
+   or `agriculture.gov.zm` (case-insensitive): no userinfo, no port (not even `:443`), no malformed port or host, no other host,
+   and a path under `/wp-content/uploads/` ending `.pdf`. Anything else (foreign hosts, unparseable authorities such as
+   `https://[`) is **excluded**: it is not Ministry evidence.
+2. **Relevance** (above), from title and file name.
+3. **Fetchability.** The URL must also parse with httpx, the parser that fetches it, and httpx must agree on the official
+   authority. A JSON listing can decode to a control character (`\u0000`, DEL, tab) or a lone surrogate (`\ud800`) that
+   `urlparse()` accepts but httpx rejects (`InvalidURL` / `UnicodeEncodeError`).
+
+An official upload PDF that cannot be fetched safely is **not** silently excluded when it is relevant: the importer cannot
+evaluate it, and it may be the newest bulletin or carry conflicting evidence, whatever its upload date. Discovery therefore fails
+the collection with `AgricultureSourceError` (`source.invalid_response`) before any download, checking every relevant candidate
+before the duplicate-date rule, so the outcome is independent of listing and search order. Such a URL is never requested. An
+unrelated official PDF with an unfetchable URL is ignored, as any unrelated document is. `fetch_pdf` independently refuses any
+URL that is not both official and fetchable before making a request. A non-official `MOA_MEDIA_URL` setting is a configuration
+error (`RuntimeError`) raised before
 any request; it records nothing. Every media and PDF request passes `follow_redirects=False`, which overrides an injected client
 configured to follow redirects. A 3xx therefore raises `HTTPStatusError` (`source.http_error`), and no redirect destination,
 foreign or official, is fetched.
@@ -813,7 +824,8 @@ An HTTP 200 from WordPress is never SUCCESS.
 - `httpx.HTTPError` (media search or bulletin download) → `source.http_error`.
 - `UnsupportedLayoutError` from the source-evolution rule → `source.unsupported_layout`.
 - Any other `AgricultureSourceError` (JSON, pagination, shape, item, date, conflicting upload dates, content type, size, PDF,
-  text layer, period, future observation, structure, conflict, empty collection) → `source.invalid_response`.
+  text layer, period, future observation, structure, conflict, empty collection, a relevant official bulletin whose URL cannot
+  be fetched safely) → `source.invalid_response`.
 
 **Adapter hardening done with this producer.** Each demonstrated escape is fixed at its own call:
 
@@ -821,7 +833,9 @@ An HTTP 200 from WordPress is never SUCCESS.
   (a 5,000-digit number raises a plain `ValueError`) → "Ministry media API returned invalid JSON". Only that call is guarded;
   `httpx.HTTPError` is not caught there.
 - `_official_pdf`: a malformed URL (`https://[`, `https://user@[`, `https://[zz]/...`) made `urlparse`/`.hostname` raise
-  `ValueError` and broke the whole discovery. It is now "not official": skipped like any foreign URL, never echoed. The check stays
+  `ValueError` and broke the whole discovery. A malformed *authority* is now "not official": excluded like any foreign URL,
+  never echoed. (A malformed *path* on an official authority is the fetchability step above: it fails the collection when the
+  bulletin is relevant.) The check stays
   strict: https, an official Ministry host, `/wp-content/uploads/`, `.pdf`.
 - `_publication_date`: only the first ten characters were read, so an ISO week date (`2026-W21-3`, read as 2026-05-20), a basic
   date (`20260521`) or trailing junk was accepted and could reorder publications, which now matters for the source-evolution rule.

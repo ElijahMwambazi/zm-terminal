@@ -78,11 +78,10 @@ class AgricultureRow:
     source: str = MOA_SOURCE
 
 
-def _official_url(url: str) -> bool:
+def _official_authority(url: object) -> bool:
     """https and an authority that is exactly an official Ministry host: no userinfo, no port (not even :443), no other host.
-    urlparse() and .hostname raise ValueError for malformed hosts (`https://[`): such a URL is not official. The URL must also
-    parse with httpx, the parser that fetches it: a JSON-decoded control character (`\\u0000`) raises httpx.InvalidURL and a
-    lone surrogate (`\\ud800`) UnicodeEncodeError there, which would otherwise escape at fetch time without a source check."""
+    urlparse() and .hostname raise ValueError for malformed hosts (`https://[`): such a URL is not official. This classifies
+    where a URL points; whether it can be safely fetched is a separate question (_fetchable)."""
     if not isinstance(url, str):
         return False
     try:
@@ -90,8 +89,17 @@ def _official_url(url: str) -> bool:
         host = parsed.hostname
     except ValueError:
         return False
-    if not (parsed.scheme == "https" and parsed.netloc.lower() in ALLOWED_HOSTS and host in ALLOWED_HOSTS):
-        return False
+    return parsed.scheme == "https" and parsed.netloc.lower() in ALLOWED_HOSTS and host in ALLOWED_HOSTS
+
+
+def _uploads_pdf_path(url: str) -> bool:
+    path = urlparse(url).path.lower()
+    return path.startswith("/wp-content/uploads/") and path.endswith(".pdf")
+
+
+def _fetchable(url: str) -> bool:
+    """httpx, the parser that fetches the URL, must accept it and agree on the official authority. A JSON-decoded control
+    character (`\\u0000`) raises httpx.InvalidURL and a lone surrogate (`\\ud800`) UnicodeEncodeError there."""
     try:
         fetched = httpx.URL(url)
     except (httpx.InvalidURL, UnicodeEncodeError):
@@ -99,11 +107,13 @@ def _official_url(url: str) -> bool:
     return fetched.scheme == "https" and fetched.host in ALLOWED_HOSTS and fetched.port is None and not fetched.userinfo
 
 
-def _official_pdf(url: str) -> bool:
-    if not _official_url(url):
-        return False
-    path = urlparse(url).path.lower()
-    return path.startswith("/wp-content/uploads/") and path.endswith(".pdf")
+def _official_url(url: object) -> bool:
+    """An official authority that can also be fetched safely: the only URLs ever requested."""
+    return _official_authority(url) and _fetchable(url)
+
+
+def _official_pdf(url: object) -> bool:
+    return _official_url(url) and _uploads_pdf_path(url)
 
 
 # WordPress REST `date`: local site time, "YYYY-MM-DDTHH:MM:SS". Only the calendar date is claimed (never an instant), but the
@@ -206,6 +216,11 @@ async def _search_all(client: httpx.AsyncClient, media_url: str, term: str) -> l
 async def discover_bulletins(client: httpx.AsyncClient) -> list[Bulletin]:
     """Read both media searches completely and return the unique relevant official PDFs.
 
+    Classification is in three separate steps. A PDF upload whose authority is not an official Ministry host (or not under
+    /wp-content/uploads/) is excluded outright. Among official upload PDFs, relevance is decided from title and file name.
+    A relevant official candidate whose URL cannot be fetched safely (httpx rejects it) cannot be evaluated and may hide newer
+    or conflicting evidence, so it fails the collection (AgricultureSourceError, never requested); an unrelated one is ignored.
+
     Entries are grouped by URL across both searches before any decision, so the result never depends on search or listing
     order: a URL is relevant if any of its entries is relevant (its title is then the smallest relevant title), and every entry
     of a relevant URL must carry the same valid upload timestamp, otherwise the chronology is inconsistent (fail closed)."""
@@ -216,19 +231,23 @@ async def discover_bulletins(client: httpx.AsyncClient) -> list[Bulletin]:
     for term in SEARCH_TERMS:
         for item in await _search_all(client, media_url, term):
             url = item.get("source_url")
-            if item.get("mime_type") != "application/pdf" or not _official_pdf(url):
+            if item.get("mime_type") != "application/pdf" or not _official_authority(url) or not _uploads_pdf_path(url):
                 continue
             title_obj = item.get("title") if isinstance(item.get("title"), dict) else {}
             entries.setdefault(url, []).append((item.get("date"), unescape(str(title_obj.get("rendered") or ""))))
-    found = []
+    relevant = {}
     for url, seen in entries.items():
         titles = sorted({title for _, title in seen if _relevant_bulletin(title, url)})
-        if not titles:
-            continue
+        if titles:
+            relevant[url] = (seen, titles[0])
+    if any(not _fetchable(url) for url in relevant):  # checked over all candidates first: order-independent outcome
+        raise AgricultureSourceError("Ministry media API lists a relevant bulletin whose URL cannot be fetched safely")
+    found = []
+    for url, (seen, title) in relevant.items():
         uploaded = {_media_datetime(when) for when, _ in seen}
         if len(uploaded) != 1:
             raise AgricultureSourceError("Ministry media API lists one bulletin with conflicting upload dates")
-        found.append(Bulletin(url, uploaded.pop().date(), titles[0]))
+        found.append(Bulletin(url, uploaded.pop().date(), title))
     return sorted(found, key=lambda x: (x.publication_date, x.source_url))
 
 
