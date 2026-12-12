@@ -25,12 +25,14 @@ competing observation.
 """
 
 import io
+import lzma
 import math
 import re
 import zipfile
+import zlib
 from dataclasses import dataclass
-from datetime import date
-from decimal import Decimal
+from datetime import date, datetime
+from decimal import Context, Decimal
 from urllib.parse import urlsplit
 
 import httpx
@@ -53,6 +55,12 @@ PRODUCT_COLUMNS = {  # header -> (product, unit)
     "Kerosene (K/L)": ("KEROSENE", "litre"), "Jet A-1 (K/L)": ("JET_A1", "litre"),
     "Low Sulphur Gas oil (K/L)": ("LSGO", "litre"),
 }
+# Failures zipfile raises on source-controlled bytes (beyond BadZipFile): a UTF-8-flagged member name that is not UTF-8 (raised
+# while the directory is read), encrypted entries, unsupported or corrupt compression. Never ValueError at large: our own
+# FuelArchiveError is one and must pass through unchanged.
+_ZIP_ERRORS = (zipfile.BadZipFile, UnicodeDecodeError, zlib.error, lzma.LZMAError, EOFError, OSError, RuntimeError,
+               NotImplementedError)
+_MEDIA_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}")  # WordPress "date" (site-local, no zone)
 IGNORED_COLUMNS = {"HFO (Kg/L)", "LPG (Kg/L)", "Bitumen (Kg/L)"}  # unit is ambiguous; not modelled
 SHEETS = {  # stripped sheet name -> price_type
     "Retail Prices": "retail", "Wholesale Prices": "wholesale",
@@ -107,7 +115,10 @@ def normalize_price(value: object, number_format: str) -> Decimal | None:
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise _InvalidValue("Unexpected price cell type")
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError as exc:  # an integer cell too large for a float: an unusable value, counted like any other
+        raise _InvalidValue("Price must be finite and positive") from exc
     if not math.isfinite(number) or number <= 0:
         raise _InvalidValue("Price must be finite and positive")
     if number_format in TWO_DP_FORMATS:
@@ -119,7 +130,11 @@ def normalize_price(value: object, number_format: str) -> Decimal | None:
         price = Decimal(f"{number:.15g}")
         if price.as_tuple().exponent < -8:
             raise _InvalidValue("Unexpected decimal precision")
-        return price if price.as_tuple().exponent <= -2 else price.quantize(Decimal("0.01"))
+        if price.as_tuple().exponent <= -2:
+            return price
+        # Padding to two places is exact; a local context sized to the result keeps it independent of the ambient Decimal
+        # context (the default 28 digits cannot hold 1e26 at two places, and a caller may have lowered the precision).
+        return price.quantize(Decimal("0.01"), context=Context(prec=price.adjusted() + 3))
     raise FuelArchiveError("Unexpected number format")
 
 
@@ -131,19 +146,22 @@ def parse_workbook(source: bytes) -> tuple[list[FuelRow], ParseStats]:
         book = load_workbook(io.BytesIO(source), data_only=True)
     except Exception as exc:  # corrupt/unsupported file; do not leak library internals
         raise FuelArchiveError("Workbook could not be read") from exc
-    sheets = {}
-    for ws in book.worksheets:
-        kind = SHEETS.get(ws.title.strip())
-        if kind:
-            if kind in sheets:
-                raise FuelArchiveError("Duplicate worksheet")
-            sheets[kind] = ws
-    if set(sheets) != {"retail", "wholesale"}:
-        raise FuelArchiveError("Unexpected worksheets")
-    stats = ParseStats()
-    rows: list[FuelRow] = []
-    for kind in ("retail", "wholesale"):
-        rows.extend(_parse_sheet(sheets[kind], kind, stats))
+    try:  # not a catch: the workbook is closed whatever the outcome; validation errors propagate unchanged
+        sheets = {}
+        for ws in book.worksheets:
+            kind = SHEETS.get(ws.title.strip())
+            if kind:
+                if kind in sheets:
+                    raise FuelArchiveError("Duplicate worksheet")
+                sheets[kind] = ws
+        if set(sheets) != {"retail", "wholesale"}:
+            raise FuelArchiveError("Unexpected worksheets")
+        stats = ParseStats()
+        rows: list[FuelRow] = []
+        for kind in ("retail", "wholesale"):
+            rows.extend(_parse_sheet(sheets[kind], kind, stats))
+    finally:
+        book.close()
     stats.valid_rows = len(rows)
     return rows, stats
 
@@ -212,8 +230,25 @@ def _parse_sheet(ws, kind: str, stats: ParseStats) -> list[FuelRow]:
 
 # ---------------- official source retrieval (no files are written) ----------------
 def _is_erb_url(url: object) -> bool:
-    parts = urlsplit(url) if isinstance(url, str) else None
-    return bool(parts and parts.scheme == "https" and parts.netloc == ERB_HOST)
+    if not isinstance(url, str):
+        return False
+    try:
+        parts = urlsplit(url)
+    except ValueError:  # unparseable (e.g. "https://["): certainly not the ERB host
+        return False
+    return parts.scheme == "https" and parts.netloc == ERB_HOST
+
+
+def _media_date(item: dict) -> datetime:
+    """The candidate's WordPress `date`, used only to choose the newest archive (never as a publication time). A missing or
+    malformed date fails closed: it must not win, or lose, the selection by arbitrary string order."""
+    value = item.get("date")
+    if not isinstance(value, str) or not _MEDIA_DATE.fullmatch(value):
+        raise FuelArchiveError("Unexpected media listing date")
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise FuelArchiveError("Unexpected media listing date") from exc
 
 
 async def fetch_archive(client: httpx.AsyncClient) -> tuple[bytes, str]:
@@ -225,7 +260,10 @@ async def fetch_archive(client: httpx.AsyncClient) -> tuple[bytes, str]:
         timeout=ERB_TIMEOUT_SECONDS, headers={"User-Agent": ERB_USER_AGENT, "Accept": "application/json"},
     )
     meta.raise_for_status()
-    items = meta.json()
+    try:  # only the decode of the listing body: malformed JSON, invalid UTF-8 or pathological nesting is a source error
+        items = meta.json()
+    except (ValueError, RecursionError) as exc:
+        raise FuelArchiveError("Unexpected media listing") from exc
     if not isinstance(items, list):
         raise FuelArchiveError("Unexpected media listing")
     candidates = [
@@ -234,7 +272,12 @@ async def fetch_archive(client: httpx.AsyncClient) -> tuple[bytes, str]:
     ]
     if not candidates:
         raise FuelArchiveError("Official archive not found")
-    url = max(candidates, key=lambda i: str(i.get("date")))["source_url"]
+    dated = [(_media_date(i), i["source_url"]) for i in candidates]
+    newest = max(when for when, _ in dated)
+    urls = {u for when, u in dated if when == newest}  # an exact duplicate entry (same URL, same date) is harmless
+    if len(urls) != 1:  # distinct archives at the newest date: never decided by listing order, nothing is downloaded
+        raise FuelArchiveError("Ambiguous newest ERB fuel archive")
+    url = urls.pop()
     data = bytearray()
     async with client.stream("GET", url, timeout=ERB_TIMEOUT_SECONDS,
                              headers={"User-Agent": ERB_USER_AGENT}) as response:
@@ -255,12 +298,12 @@ def _extract_xlsx(zip_bytes: bytes) -> bytes:
             if files[0].file_size > MAX_XLSX_BYTES:
                 raise FuelArchiveError("Workbook is larger than expected")
             data = archive.read(files[0])
-    except zipfile.BadZipFile as exc:
+    except _ZIP_ERRORS as exc:
         raise FuelArchiveError("Archive could not be read") from exc
     try:  # guard against a decompression bomb inside the workbook itself
         with zipfile.ZipFile(io.BytesIO(data)) as workbook:
             if sum(i.file_size for i in workbook.infolist()) > MAX_UNCOMPRESSED_BYTES:
                 raise FuelArchiveError("Workbook is larger than expected")
-    except zipfile.BadZipFile as exc:
+    except _ZIP_ERRORS as exc:
         raise FuelArchiveError("Workbook could not be read") from exc
     return data

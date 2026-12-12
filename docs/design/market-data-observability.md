@@ -2,8 +2,9 @@
 
 Status: storage foundation only. Migration `db/init/018_market_data_observability.sql`, adapter `apps/api/app/services/data_observability.py`,
 tests `apps/api/tests/test_data_observability.py` (offline) and `test_data_observability_db.py` / `test_application_role_privileges.py`
-(disposable PostgreSQL). Producers: the manual IMF Copper importer (section 20), the manual Bitstamp BTC/USD daily importer (section 21) and the manual
-World Bank Oil Brent/WTI monthly importer (section 22). No other job, and no API or UI, uses it yet.
+(disposable PostgreSQL). Producers: the manual IMF Copper importer (section 20), the manual Bitstamp BTC/USD daily importer (section 21), the manual
+World Bank Oil Brent/WTI monthly importer (section 22) and the manual ERB fuel archive importer (section 23). No other job, and no API
+or UI, uses it yet.
 
 ## 1. Purpose
 
@@ -289,8 +290,8 @@ source observation, never a stored outcome.
 
 ## 19. Not implemented
 
-- integration of the remaining jobs (only the IMF Copper, Bitstamp BTC/USD daily and World Bank Oil importers write to the ledger;
-  sections 20-22)
+- integration of the remaining jobs (only the IMF Copper, Bitstamp BTC/USD daily, World Bank Oil and ERB fuel archive importers write
+  to the ledger; sections 20-23)
 - provider polling
 - automatic ingestion
 - scheduling
@@ -567,3 +568,125 @@ unchanged; no ids or ledger state are printed.
 **No freshness yet.** No Oil `FreshnessPolicy` and no `evaluate_freshness`. `OIL_STALE_AFTER_MONTHS` and the Oil API's `stale`
 are unchanged, and derived `OIL ZM` is untouched; derived propagation is a later slice. World Bank rights are unchanged: public
 redistribution or commercial deployment remains subject to the existing review.
+
+## 23. Fourth producer: ERB fuel archive
+
+`apps/api/app/jobs/backfill_fuel.py` (manual, `python -m app.jobs.backfill_fuel`) imports ERB's official "Pump and Wholesale Prices" XLSX
+archive, found through ERB's WordPress media API. Tests: `apps/api/tests/test_fuel_observability.py` (offline, including the adapter
+hardening) and `test_fuel_observability_db.py` (all migrations, real application-role login).
+
+**Keys.** `OBSERVABILITY_DATASET_KEY = "fuel.prices.monthly"`, `OBSERVABILITY_SOURCE_KEY = "erb.pump_wholesale_archive"`, constants beside
+the job. They are never derived from the range, a product, retail/wholesale, the archive URL, the media id or the WordPress date.
+
+**A collection with cell-level quality.** One archive holds retail and wholesale prices for several products, and individual cells may
+be missing, unusable or ambiguous while the archive is still valid. The importer fetches and parses one archive and stores the selection
+in one atomic Fuel transaction. So the pair describes the **combined** retail/wholesale import:
+
+- one source check per run;
+- at most one ingestion attempt, never one per product or price type.
+
+**Source health is not cell quality.** Keep these separate:
+
+- The parser's counters (`missing_cells`, `hidden_precision_cells`, `invalid_value_cells`, `ambiguous_duplicate_cells`) are data
+  quality and coverage. They are reported unchanged and never turn the source check into ERROR.
+- A cell the parser cannot use (junk, non-finite, non-positive, too large for a float, hidden precision) is counted and omitted, as
+  before.
+- A product-month with competing observations is ambiguous and omitted, as before.
+
+**Source latest: newest usable month.** After the complete parse, the SUCCESS check records
+`max(r.effective_date for r in rows)` as `ObservationId.month(...)`.
+
+- MONTH, not DATE: Fuel storage keys a pricing month by its first day (`effective_date`), but the logical observation is the
+  month. 2026-10-01 means "October 2026 prices", not an event on the 1st.
+- Rows are the usable observations that survive the verified parser rules. A worksheet row whose tracked cells are all missing,
+  rejected or ambiguous is not an observation: with September usable and October entirely unusable, the check records MONTH 2026-09.
+- A partially covered latest month (Petrol valid; Diesel missing; another cell invalid, hidden or ambiguous) still records that month.
+- `--from`/`--to` narrow only what is stored. A request for 2026-01..2026-03 against an archive usable through 2026-10 stores
+  January to March and records MONTH 2026-10.
+- An archive with **no** usable observation, whether header-only or every cell unusable, raises `FuelArchiveError` after the full
+  parse, so `source.invalid_response`. The importer enforces this; `parse_workbook` keeps its low-level semantics. For a historical
+  archive this is a contract failure, not a `NO_PUBLICATION`, and SUCCESS is never recorded without an observation.
+
+**`published_at` is NULL.** The media item's WordPress `date` is upload metadata, not an established publication instant for the
+prices. It is used only to choose the newest archive. Nothing is fabricated from it, the month start, retrieval time, `checked_at`
+or the filename.
+
+**When SUCCESS is recorded.** Only after all of these succeeded, with `checked_at` read afterwards:
+
+1. the media request;
+2. selecting the archive from validated candidates;
+3. the archive download;
+4. the ZIP safety checks;
+5. the embedded-XLSX checks;
+6. the complete parse;
+7. at least one usable observation.
+
+An HTTP 200 alone is never SUCCESS.
+
+**Errors.** `NO_PUBLICATION` is not used. Each case re-raises the original for the CLI, and neither starts an attempt or touches Fuel
+storage.
+
+- `httpx.HTTPError` (media or archive request) → `source.http_error`.
+- `FuelArchiveError` → `source.invalid_response`.
+
+**Adapter hardening done with this producer.** Each demonstrated escape is fixed at its own call:
+
+- Media-listing JSON decoding: `JSONDecodeError`, `UnicodeDecodeError` and deep-nesting `RecursionError` → "Unexpected media listing".
+- `_is_erb_url`: an unparseable URL (`https://[`) made `urlsplit` raise `ValueError` and broke the whole listing. It is now "not the
+  ERB host": skipped like any foreign URL, never chosen, and the error never echoes it. The host check stays strict: https, exact
+  netloc, no port or userinfo.
+- Media-date selection: candidates were ranked by `str(item["date"])`, so a missing (`"None"`), non-ISO or non-string date silently
+  beat the real newest archive. A candidate's date must now be a valid WordPress `YYYY-MM-DDTHH:MM:SS` datetime, otherwise
+  "Unexpected media listing date" (fail closed). Valid dates are compared as datetimes, which matches their former string order.
+  If the newest validated datetime belongs to two or more **distinct** archive URLs, the choice would depend on listing order, so the
+  fetch fails closed with "Ambiguous newest ERB fuel archive" (no URL in the message) before either archive is downloaded. Repeated
+  entries for the exact same URL and date are harmless and select that URL.
+- `normalize_price`: an integer too large for a float raised `OverflowError` out of `parse_workbook`. It is now a counted invalid
+  cell, not a whole-archive failure.
+- Archive member decoding: encrypted members, unsupported compression and corrupt deflate or bzip2 streams raised `RuntimeError`,
+  `NotImplementedError`, `OSError` or `zlib.error`. They are now "Archive could not be read".
+- ZIP metadata: a member name flagged UTF-8 but holding invalid UTF-8 raised `UnicodeDecodeError` while zipfile read the directory.
+  This happened in the outer archive and in the embedded XLSX's own ZIP (the decompression-bomb guard opens it). It is now "Archive
+  could not be read" for the outer archive and "Workbook could not be read" for the embedded XLSX, without the name. Valid Unicode
+  member names are unaffected.
+- Both are `source.invalid_response`, never `source.http_error`.
+- The workbook is closed after parsing, on success and on a layout failure. Semantic validation is not inside a library catch.
+
+The parser loads in full (not read-only) mode, so malformed worksheet XML already failed inside `load_workbook` as "Workbook could not
+be read". That was reproduced and is now pinned by tests.
+
+**Range errors are caller errors.** `start > end` and `end > today` fail before any request: no check, no attempt, no store. A valid
+range holding no usable row records the SUCCESS check, with no attempt and no store.
+
+**Write order, failures, transactions.** As in sections 20-22:
+
+```
+source check (SUCCESS) -> attempt (linked) -> Fuel store transaction -> terminal result
+```
+
+- Every database call runs through `asyncio.to_thread`.
+- Success, including a no-op rerun, is `success`.
+- `FuelConflictError` → `store.conflict`; any other store exception → `store.error`. The original is re-raised, and the store's
+  whole-transaction rollback is unchanged. No price reaches the ledger.
+- A failed SUCCESS check or attempt write stops before the store.
+- A failed terminal write fails the job and leaves the attempt open, possibly after the rows committed. A failed terminal or source
+  ERROR write propagates chained to the original failure.
+- Nothing is compensated. A rerun records a new check and attempt and finishes as a successful no-op.
+- The four records are separate transactions.
+
+**Dry run.** It still lists media, downloads, validates, parses, counts and selects. It writes no evidence, reads no ledger and
+acquires no database engine, for valid and invalid sources alike.
+
+**Event clock.** `run_backfill(..., now=None, clock=None)`:
+
+- `now` keeps its meaning: today for the range check, and the stored `retrieved_at`.
+- `clock` supplies `checked_at`, `started_at` and `finished_at`. It is `now` when only `now` is given, otherwise the aware system UTC
+  clock. It is passed through when the job opens its own HTTP client and re-enters.
+
+**CLI.** stdout fields are unchanged; no ids or ledger state are printed. A malformed listing now prints the bounded "Unexpected
+media listing" instead of the JSON decoder's message.
+
+**Not covered.** The monthly build-ups and press-statement PDF importer (`backfill_fuel_buildups.py`) is a different source shape:
+multiple monthly PDFs, missing documents, OCR, reconciliation and requested-month discovery. It needs its own observability design
+and writes nothing to the ledger. **No freshness yet**: no Fuel `FreshnessPolicy`, no `evaluate_freshness`; the fuel API and the
+view's newest-month note are unchanged.
